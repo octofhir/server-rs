@@ -1530,6 +1530,68 @@ async fn test_transaction_rollback_preserves_existing_data() {
 // =============================================================================
 
 #[tokio::test]
+async fn bundle_entry_validation_preserves_transaction_atomicity() {
+    let (_container, postgres_url) = start_postgres().await;
+    let config = create_config(&postgres_url);
+    let (base, shutdown, _handle) = start_server(&config).await;
+    let client = reqwest::Client::new();
+
+    for bundle_type in ["transaction", "batch"] {
+        let response = client
+            .post(&base)
+            .json(&json!({"resourceType": "Bundle", "type": bundle_type}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let bundle: Value = response.json().await.unwrap();
+        assert_eq!(bundle["type"], format!("{bundle_type}-response"));
+        assert_eq!(bundle["entry"], json!([]));
+    }
+
+    let patient_id = "bundle-validation";
+    let valid = json!({
+        "resource": {"resourceType": "Patient", "id": patient_id, "active": true},
+        "request": {"method": "PUT", "url": format!("Patient/{patient_id}")},
+    });
+    let invalid = json!({"resource": {"resourceType": "Patient"}});
+
+    let response = client
+        .post(&base)
+        .json(&json!({"resourceType": "Bundle", "type": "transaction", "entry": [valid, invalid]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let outcome: Value = response.json().await.unwrap();
+    assert_eq!(outcome["resourceType"], "OperationOutcome");
+
+    for path in [
+        format!("Patient/{patient_id}"),
+        "NoSuchType/id".to_owned(),
+        "NoSuchType/id/_history/1".to_owned(),
+    ] {
+        let response = client.get(format!("{base}/{path}")).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+        let outcome: Value = response.json().await.unwrap();
+        assert_eq!(outcome["resourceType"], "OperationOutcome");
+    }
+
+    let response = client
+        .post(&base)
+        .json(&json!({"resourceType": "Bundle", "type": "batch", "entry": [valid, invalid]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let bundle: Value = response.json().await.unwrap();
+    assert_eq!(bundle["type"], "batch-response");
+    assert_eq!(bundle["entry"][0]["response"]["status"], "201 Created");
+    assert_eq!(bundle["entry"][1]["response"]["status"], "400 Bad Request");
+    shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn test_batch_partial_failure() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);

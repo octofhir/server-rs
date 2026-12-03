@@ -40,8 +40,26 @@ fn should_skip_validation(headers: &HeaderMap, config: &crate::config::Validatio
         .unwrap_or(false)
 }
 
-/// Apply the same identity contract before any Bundle path normalizes a body.
-fn validate_bundle_entry_identity(entry: &Value) -> Result<(), ApiError> {
+/// Validate the request and resource identity before any Bundle path normalizes a body.
+fn validate_bundle_entry(entry: &Value) -> Result<(), ApiError> {
+    let request = &entry["request"];
+    let method = request["method"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing request.method in bundle entry"))?
+        .to_ascii_uppercase();
+    if !matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH"
+    ) {
+        return Err(ApiError::bad_request(format!(
+            "Unknown HTTP method in bundle entry: {method}"
+        )));
+    }
+    let url = request["url"]
+        .as_str()
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing request.url in bundle entry"))?;
+
     if let Some(full_url) = entry.get("fullUrl") {
         let full_url = full_url
             .as_str()
@@ -75,19 +93,12 @@ fn validate_bundle_entry_identity(entry: &Value) -> Result<(), ApiError> {
             }
         }
     }
-    let method = entry["request"]["method"]
-        .as_str()
-        .unwrap_or("")
-        .to_uppercase();
     if !matches!(method.as_str(), "POST" | "PUT") {
         return Ok(());
     }
     let resource = entry
         .get("resource")
         .ok_or_else(|| ApiError::bad_request("POST/PUT entry requires a resource"))?;
-    let url = entry["request"]["url"]
-        .as_str()
-        .ok_or_else(|| ApiError::bad_request("Missing request.url"))?;
     let path = url.split('?').next().unwrap_or(url);
     let segments: Vec<_> = path.split('/').collect();
     let resource_type = segments.first().copied().unwrap_or("");
@@ -1778,6 +1789,11 @@ pub async fn read_resource(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
+    if !state.resource_type_set.load().contains(&resource_type) {
+        return Err(ApiError::not_found(format!(
+            "Unknown resource type: {resource_type}"
+        )));
+    }
     // Try resource cache first
     let stored: Option<std::sync::Arc<octofhir_storage::RawStoredResource>> =
         if let Some(cache) = &state.resource_cache {
@@ -1875,6 +1891,11 @@ pub async fn vread_resource(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if !state.resource_type_set.load().contains(&resource_type) {
+        return Err(ApiError::not_found(format!(
+            "Unknown resource type: {resource_type}"
+        )));
+    }
     // Use vread_raw to get the specific version as raw JSON (no Value round-trip)
     match state
         .storage
@@ -5096,7 +5117,7 @@ pub async fn transaction_handler(
     State(state): State<crate::server::AppState>,
     Extension(auth): Extension<Arc<octofhir_auth::middleware::AuthContext>>,
     headers: HeaderMap,
-    Json(bundle): Json<Value>,
+    Json(mut bundle): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
     // Check for Prefer: respond-async header
     let prefer_async = headers
@@ -5123,6 +5144,11 @@ pub async fn transaction_handler(
         return Err(ApiError::bad_request(
             "Expected Bundle resource at root endpoint",
         ));
+    }
+
+    // A transaction or batch may contain zero entries. FHIR JSON can omit the array.
+    if bundle.get("entry").is_none() {
+        bundle["entry"] = json!([]);
     }
 
     let bundle_type = bundle["type"]
@@ -5262,7 +5288,7 @@ pub(crate) async fn execute_worker_write_chunk(
         .unwrap_or_else(|| state.anonymous_auth_context.clone());
     let mut contexts = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
-        validate_bundle_entry_identity(entry)?;
+        validate_bundle_entry(entry)?;
         if let Some(authorization) =
             crate::authorization::authorize_batch_write(state, &auth, entry)?
         {
@@ -5296,7 +5322,7 @@ pub(crate) async fn execute_trusted_write_chunk(
         return Ok(result["result"].clone());
     }
     for entry in &entries {
-        validate_bundle_entry_identity(entry)?;
+        validate_bundle_entry(entry)?;
     }
     let mut writes =
         crate::write::PreparedTransactionWrites::prepare(state, HashMap::new()).await?;
@@ -5344,7 +5370,7 @@ async fn process_transaction(
     }
 
     for entry in &mut planned_entries {
-        validate_bundle_entry_identity(entry)?;
+        validate_bundle_entry(entry)?;
         if entry["request"]["method"]
             .as_str()
             .is_some_and(|method| method.eq_ignore_ascii_case("POST"))
@@ -6325,10 +6351,8 @@ async fn process_transaction(
 
     let mut response_entries: Vec<Value> = response_entries
         .into_iter()
-        .map(|opt| {
-            opt.unwrap_or_else(|| json!({"response": {"status": "500 Internal Server Error"}}))
-        })
-        .collect();
+        .collect::<Option<_>>()
+        .ok_or_else(|| ApiError::internal("Transaction entry execution produced no response"))?;
     for entry in &mut response_entries {
         rebase_bundle_response_urls(state, entry);
     }
@@ -7325,7 +7349,7 @@ async fn process_batch(
 
     // Process each entry independently (no rollback on failure)
     for entry in entries {
-        if let Err(error) = validate_bundle_entry_identity(entry) {
+        if let Err(error) = validate_bundle_entry(entry) {
             response_entries.push(json!({"response": {
                 "status": format!("{} {}", error.status_code().as_u16(), error.status_code().canonical_reason().unwrap_or("Error")),
                 "outcome": error.to_operation_outcome()
