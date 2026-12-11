@@ -284,6 +284,35 @@ explicit UTC offset. Use a custom StructureMap for other message layouts,
 including specimen-level results.
 See [HL7 ORU to Bundle mapping](https://hl7.org/fhir/uv/v2mappings/ConceptMap-message-oru-r01-to-bundle.html).
 
+#### Receive HL7 v2 over MLLP
+
+Enable an MLLP interface in the server configuration and register a backend
+client that can create and search Bundles.
+
+```toml
+[hl7v2.mllp]
+listen = "127.0.0.1:2575"
+interface = "hospital-lab-v1"
+sender_application = "LAB"
+sender_facility = "HOSPITAL"
+client_id = "hl7-import"
+scopes = ["system/Bundle.crs"]
+target = "Bundle"
+```
+
+The listener accepts UTF-8 HL7 v2.5.1 enhanced acknowledgements with
+`MSH-15=AL` and `MSH-16=NE`. It checks the configured peer and sender before
+admission and sends `CA` after PostgreSQL commits receipt. An identical retry
+receives the original ACK. Different bytes under the same sender and control
+ID receive `CE`. For a non-loopback listener, configure `peer_networks` for
+the trusted peer or transport proxy.
+
+The worker converts accepted messages to searchable FHIR collection Bundles.
+Choose `target = "Patient"` for built-in ADT projection or `"Bundle"` for ORU.
+In the ADT case the Bundle contains the projected Patient. Conversion failures
+go to quarantine in the PostgreSQL inbox. Keep the interface name stable for
+the same sender namespace and run MLLP over a protected network or TLS tunnel.
+
 ### $validate
 
 ```bash

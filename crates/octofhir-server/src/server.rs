@@ -2223,6 +2223,7 @@ async fn build_app_with_runtime(
     crate::dicom::sync::start(&state, &background)
         .await
         .map_err(anyhow::Error::msg)?;
+    crate::hl7v2_mllp::start(&state, &background).await?;
     tracing::info!("Async job executor configured for bulk export and ViewDefinition export");
 
     let internal_router = state.internal_router.clone();

@@ -1862,6 +1862,35 @@ impl Default for SqlOnFhirConfig {
 pub struct Hl7v2Config {
     #[serde(default)]
     pub routes: Vec<Hl7v2Route>,
+    pub mllp: Option<Hl7v2MllpConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hl7v2MllpConfig {
+    pub listen: SocketAddr,
+    pub interface: String,
+    pub sender_application: String,
+    pub sender_facility: String,
+    #[serde(default)]
+    pub peer_networks: Vec<ipnetwork::IpNetwork>,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    pub target: Hl7v2MllpTarget,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum Hl7v2MllpTarget {
+    Patient,
+    Bundle,
+}
+
+impl Hl7v2MllpTarget {
+    pub(crate) fn resource_type(self) -> &'static str {
+        match self {
+            Self::Patient => "Patient",
+            Self::Bundle => "Bundle",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1881,6 +1910,33 @@ impl Hl7v2Route {
 
 impl Hl7v2Config {
     fn validate(&self, fml_enabled: bool) -> Result<(), String> {
+        if let Some(mllp) = &self.mllp {
+            if !mllp.listen.ip().is_loopback() && mllp.peer_networks.is_empty() {
+                return Err("hl7v2.mllp.peer_networks is required outside loopback".into());
+            }
+            if [
+                &mllp.interface,
+                &mllp.sender_application,
+                &mllp.sender_facility,
+                &mllp.client_id,
+            ]
+            .into_iter()
+            .any(|value| {
+                value.trim().is_empty() || value.len() > 128 || value.chars().any(char::is_control)
+            }) {
+                return Err(
+                    "hl7v2.mllp needs valid interface, sender and client identifiers".into(),
+                );
+            }
+            if mllp.scopes.is_empty()
+                || mllp
+                    .scopes
+                    .iter()
+                    .any(|scope| !scope.starts_with("system/"))
+            {
+                return Err("hl7v2.mllp.scopes requires backend system scopes".into());
+            }
+        }
         if !fml_enabled && !self.routes.is_empty() {
             return Err("hl7v2.routes requires fml.enabled".into());
         }

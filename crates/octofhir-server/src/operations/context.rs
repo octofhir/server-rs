@@ -122,26 +122,33 @@ impl OperationContext {
         client_id: &str,
         scopes: &[String],
     ) -> Result<Self, OperationError> {
+        Self::for_service_operation(state, client_id, scopes, "$dicom-sync").await
+    }
+
+    pub(crate) async fn for_service_operation(
+        state: &AppState,
+        client_id: &str,
+        scopes: &[String],
+        operation: &str,
+    ) -> Result<Self, OperationError> {
         use octofhir_auth::{middleware::AuthContext, token::AccessTokenClaims, types::GrantType};
         let client = state
             .auth_state
             .client_storage
             .find_by_client_id(client_id)
             .await
-            .map_err(|_| ApiError::internal("Cannot resolve DICOM service identity"))?
+            .map_err(|_| ApiError::internal("Cannot resolve backend service identity"))?
             .filter(|client| {
                 client.active && client.is_grant_type_allowed(GrantType::ClientCredentials)
             })
-            .ok_or_else(|| {
-                ApiError::forbidden("DICOM backend client is inactive or unavailable")
-            })?;
+            .ok_or_else(|| ApiError::forbidden("Backend client is inactive or unavailable"))?;
         if scopes.is_empty()
             || scopes
                 .iter()
                 .any(|scope| !scope.starts_with("system/") || !client.is_scope_allowed(scope))
         {
             return Err(ApiError::forbidden(
-                "DICOM service scopes exceed current client registration",
+                "Backend service scopes exceed current client registration",
             )
             .into());
         }
@@ -161,7 +168,7 @@ impl OperationContext {
             auth: Some(auth),
             request_id: uuid::Uuid::new_v4().to_string(),
             if_match: None,
-            request_url: format!("{}/$dicom-sync", state.fhir_base_url()),
+            request_url: format!("{}/{operation}", state.fhir_base_url()),
             respond_async: false,
             lenient: false,
             separate_status: false,

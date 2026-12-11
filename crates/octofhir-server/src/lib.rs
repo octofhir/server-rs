@@ -28,6 +28,7 @@ pub mod egress;
 pub mod events;
 pub mod gateway;
 pub mod handlers;
+mod hl7v2_mllp;
 pub mod hooks;
 pub mod json_schema;
 mod lifecycle;

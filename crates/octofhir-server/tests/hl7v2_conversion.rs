@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use octofhir_config::ConfigurationManager;
+use octofhir_hl7v2::{ack, mllp::transport, wire::Message};
 use octofhir_server::{
     AppConfig, PostgresStorageConfig, build_app,
-    config::{Hl7v2Route, PackageSpec},
+    config::{BackendClientConfig, Hl7v2MllpConfig, Hl7v2MllpTarget, Hl7v2Route, PackageSpec},
 };
 use serde_json::{Value, json};
 use testcontainers::{ImageExt, runners::AsyncRunner};
@@ -72,6 +73,25 @@ async fn scenario() {
         url: Some("https://hl7.org/fhir/R4/hl7.fhir.r4.core.tgz".into()),
     }];
     config.auth.policy.anonymous_access = true;
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mllp_addr = reserved.local_addr().unwrap();
+    config.bootstrap.backend_client = Some(BackendClientConfig {
+        client_id: "hl7v2-test".into(),
+        client_secret: Some("isolated-hl7v2-test-secret".into()),
+        name: None,
+        description: None,
+        scopes: vec!["system/Bundle.crs".into()],
+    });
+    config.hl7v2.mllp = Some(Hl7v2MllpConfig {
+        listen: mllp_addr,
+        interface: "synthetic-adt".into(),
+        sender_application: "REG".into(),
+        sender_facility: "CLINIC".into(),
+        peer_networks: Vec::new(),
+        client_id: "hl7v2-test".into(),
+        scopes: vec!["system/Bundle.crs".into()],
+        target: Hl7v2MllpTarget::Patient,
+    });
     config.fml.map_folders = vec![maps.path().to_string_lossy().into_owned()];
     let canonical = format!("{MAP_URL}|1.0");
     config.hl7v2.routes = vec![Hl7v2Route {
@@ -82,6 +102,7 @@ async fn scenario() {
         target: "Basic".into(),
     }];
     let manager = Arc::new(ConfigurationManager::builder().build().await.unwrap());
+    drop(reserved);
     let app = build_app(&config, manager).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
@@ -173,5 +194,58 @@ async fn scenario() {
         convert(&repeated, &[bundle_target]).await.unwrap().status(),
         400
     );
+
+    let wire = ADT.replacen("2.5.1\r", "2.5.1|||AL|NE\r", 1);
+    let mut connection = transport::Connection::connect(mllp_addr, transport::Config::default())
+        .await
+        .unwrap();
+    let message = Message::parse(wire.as_bytes()).unwrap();
+    let first = connection
+        .request(&message, ack::Mode::EnhancedAcceptOnly)
+        .await
+        .unwrap();
+    let duplicate = connection
+        .request(&message, ack::Mode::EnhancedAcceptOnly)
+        .await
+        .unwrap();
+    assert_eq!(first.code, ack::Code::CA);
+    assert_eq!(first.message.original(), duplicate.message.original());
+    let changed = wire.replace("Sample^Alex", "Synthetic^Different");
+    let changed = Message::parse(changed.as_bytes()).unwrap();
+    let conflict = connection
+        .request(&changed, ack::Mode::EnhancedAcceptOnly)
+        .await
+        .unwrap();
+    assert_eq!(conflict.code, ack::Code::CE);
+    let pool = sqlx_postgres::PgPoolOptions::new()
+        .connect(&config.storage.postgres.as_ref().unwrap().connection_url())
+        .await
+        .unwrap();
+    let mut state = String::new();
+    for _ in 0..60 {
+        state = sqlx_core::query_scalar::query_scalar("SELECT state FROM hl7v2.inbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if state == "completed" || state == "quarantined" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(state, "completed");
+    let bundles: Value = client
+        .get(format!(
+            "{}/Bundle",
+            endpoint.trim_end_matches("/$hl7v2-convert")
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let published = &bundles["entry"][0]["resource"];
+    assert_eq!(published["entry"][0]["resource"]["resourceType"], "Patient");
+    assert_eq!(bundles["entry"].as_array().unwrap().len(), 1);
     server.abort();
 }
