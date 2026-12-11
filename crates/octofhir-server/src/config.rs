@@ -1872,7 +1872,7 @@ pub struct Hl7v2MllpConfig {
     pub sender_application: String,
     pub sender_facility: String,
     #[serde(default)]
-    pub peer_networks: Vec<ipnetwork::IpNetwork>,
+    pub peer_networks: Vec<String>,
     pub client_id: String,
     pub scopes: Vec<String>,
     pub target: Hl7v2MllpTarget,
@@ -1913,6 +1913,11 @@ impl Hl7v2Config {
         if let Some(mllp) = &self.mllp {
             if !mllp.listen.ip().is_loopback() && mllp.peer_networks.is_empty() {
                 return Err("hl7v2.mllp.peer_networks is required outside loopback".into());
+            }
+            for network in &mllp.peer_networks {
+                network
+                    .parse::<ipnetwork::IpNetwork>()
+                    .map_err(|_| "hl7v2.mllp.peer_networks must contain valid CIDR ranges")?;
             }
             if [
                 &mllp.interface,

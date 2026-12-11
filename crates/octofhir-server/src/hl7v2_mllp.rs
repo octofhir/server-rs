@@ -15,7 +15,7 @@ use octofhir_hl7v2::{
     wire::{Message, ParseOptions},
 };
 use octofhir_storage::SearchParams;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -33,6 +33,7 @@ const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 
 struct Interface {
     config: Hl7v2MllpConfig,
+    peer_networks: Vec<ipnetwork::IpNetwork>,
     inbox: Inbox,
     scope: String,
     plan: [u8; 32],
@@ -57,8 +58,14 @@ pub(crate) async fn start(state: &AppState, runtime: &BackgroundRuntime) -> anyh
         MAX_PAYLOAD,
         Duration::from_secs(10),
     )?;
+    let peer_networks = config
+        .peer_networks
+        .iter()
+        .map(|network| network.parse())
+        .collect::<Result<Vec<_>, _>>()?;
     let interface = Arc::new(Interface {
         config,
+        peer_networks,
         inbox,
         scope,
         plan,
@@ -102,11 +109,10 @@ async fn receive(
         std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(peer.ip(), Into::into),
         ip => ip,
     };
-    let allowed = if interface.config.peer_networks.is_empty() {
+    let allowed = if interface.peer_networks.is_empty() {
         peer_ip.is_loopback()
     } else {
         interface
-            .config
             .peer_networks
             .iter()
             .any(|network| network.contains(peer_ip))
