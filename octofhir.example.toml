@@ -282,3 +282,19 @@ allow_writes = false
 # type = "environment"
 # accessKeyIdEnv = "IG_S3_ACCESS_KEY_ID"
 # secretAccessKeyEnv = "IG_S3_SECRET_ACCESS_KEY"
+
+# Optional private S3 bucket for native Binary uploads.
+# [files.s3]
+# provider = "private-igs"
+# bucket = "clinical-files"
+# max_bytes = 268435456
+
+# Optional HL7 v2.5.1 listener for a trusted source.
+# [hl7v2.mllp]
+# listen = "127.0.0.1:2575"
+# interface = "hospital-lab-v1"
+# sender_application = "LAB"
+# sender_facility = "HOSPITAL"
+# client_id = "hl7-import"
+# scopes = ["system/Bundle.crs"]
+# target = "Bundle"
