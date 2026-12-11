@@ -4220,6 +4220,13 @@ fn apply_summary(resource: &Value, summary: &str) -> Value {
             if let Some(text) = resource.get("text") {
                 result["text"] = text.clone();
             }
+            if resource["resourceType"] == "Binary" {
+                for field in ["contentType", "securityContext"] {
+                    if let Some(value) = resource.get(field) {
+                        result[field] = value.clone();
+                    }
+                }
+            }
             result
         }
         "text" => {

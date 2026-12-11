@@ -270,10 +270,11 @@ async fn child() {
     let manager = Arc::new(ConfigurationManager::builder().build().await.unwrap());
     let app = build_app(&config, manager).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/fhir", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}/fhir");
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
-    let bytes: Vec<u8> = (0..3 * 1024 * 1024)
+    let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 2)
         .map(|index| (index % 241) as u8)
         .collect();
     let uploaded = client
@@ -298,6 +299,7 @@ async fn child() {
         .await
         .unwrap();
     assert_eq!(metadata["contentType"], "application/octet-stream");
+    assert_eq!(metadata["resourceType"], "Binary");
     assert!(metadata.get("data").is_none());
     let encoded: Value = client
         .get(&read)
@@ -326,14 +328,17 @@ async fn child() {
         assert_eq!(native.content_length(), Some(bytes.len() as u64));
         assert_eq!(&native.bytes().await.unwrap()[..], bytes.as_slice());
     }
-    let oversized = client
-        .post(format!("{base}/Binary"))
-        .header("Content-Type", "application/octet-stream")
-        .body(vec![0u8; 4 * 1024 * 1024 + 1])
-        .send()
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let mut oversized = BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+    oversized.write_all(
+        b"POST /fhir/Binary HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 4194305\r\nExpect: 100-continue\r\n\r\n",
+    ).await.unwrap();
+    let mut status = String::new();
+    tokio::time::timeout(Duration::from_secs(5), oversized.read_line(&mut status))
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(oversized.status(), 413);
+    assert!(status.starts_with("HTTP/1.1 413 "), "{status}");
     let valid = json!({"resourceType":"Patient","meta":{"profile":[PROFILE]},"identifier":[{"system":"http://fhir.ru/core/systems/snils","value":"123-456-789 00","type":{"coding":[{"code":"SB"}]}}]});
     let response = client
         .post(format!("{base}/Patient"))
