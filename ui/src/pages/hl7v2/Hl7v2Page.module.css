@@ -1,0 +1,90 @@
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--octo-spacing-md);
+  align-items: start;
+  min-height: 0;
+  overflow: auto;
+}
+
+.panel {
+  display: grid;
+  gap: var(--octo-spacing-md);
+  padding: var(--octo-spacing-md);
+  border: 1px solid var(--octo-border-subtle);
+  border-radius: var(--octo-radius-lg);
+  background: var(--octo-surface-1);
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: var(--octo-spacing-sm);
+}
+
+.editor {
+  display: grid;
+  gap: var(--octo-spacing-xs);
+  font-weight: 500;
+  font-size: 13px;
+}
+
+.editor textarea,
+.output {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  padding: var(--octo-spacing-sm);
+  border: 1px solid var(--octo-border-subtle);
+  border-radius: var(--octo-radius-md);
+  background: var(--octo-surface-2);
+  color: var(--octo-text-primary);
+  font: 13px / 1.5 var(--octo-typography-mono);
+}
+
+.editor textarea {
+  resize: vertical;
+  min-height: 5rem;
+}
+
+.output {
+  max-height: 65vh;
+  overflow: auto;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--octo-spacing-sm);
+}
+
+.title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.empty,
+.notices,
+.errors {
+  margin: 0;
+  font-size: 13px;
+  color: var(--octo-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.notices,
+.errors {
+  padding-inline-start: 1.25rem;
+}
+
+.errors {
+  color: var(--octo-text-danger, var(--octo-text-primary));
+}
+
+@media (max-width: 900px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

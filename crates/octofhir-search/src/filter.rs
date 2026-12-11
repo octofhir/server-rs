@@ -27,7 +27,7 @@
 use crate::ir::search_type_name;
 use crate::ir::sql::SqlExpr;
 use crate::parameters::{SearchModifier, SearchParameterType, SearchPrefix};
-use crate::parser::{ParsedParam, ParsedValue};
+use crate::parser::{ParsedParam, ParsedValue, escape_search_value};
 use crate::registry::SearchParameterRegistry;
 use crate::sql_builder::{SqlBuilder, SqlBuilderError};
 use crate::types::dispatch_search_with_registry;
@@ -409,19 +409,6 @@ fn comparison_to_search(
         },
         _ => None,
     }
-}
-
-/// Escape the FHIR search value delimiters, so a `_filter` string value is
-/// matched literally rather than split into an OR list or a token pair.
-fn escape_search_value(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for c in value.chars() {
-        if matches!(c, '\\' | ',' | '$' | '|') {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
 }
 
 /// Render one `_filter` expression as a SQL condition. Each comparison is the

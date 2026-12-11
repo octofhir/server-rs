@@ -147,6 +147,103 @@ Independent execution of each entry.
 
 ## Operations
 
+### Patient identity matching
+
+`POST /fhir/Patient/$match` accepts a Patient fragment directly or in the
+`resource` parameter. It matches the exact combination of all supplied
+`Identifier.system` and `Identifier.value` pairs among Patients visible to
+the caller. Provide at least one identifier with an absolute system URI.
+
+```http
+POST /fhir/Patient/$match
+Content-Type: application/fhir+json
+
+{
+  "resourceType": "Parameters",
+  "parameter": [
+    {
+      "name": "resource",
+      "resource": {
+        "resourceType": "Patient",
+        "identifier": [{ "system": "urn:oid:1.2.3", "value": "demo-42" }]
+      }
+    },
+    { "name": "onlyCertainMatches", "valueBoolean": true },
+    { "name": "count", "valueInteger": 5 }
+  ]
+}
+```
+
+A unique visible match has grade `certain`. Multiple visible matches have
+grade `possible`. With `onlyCertainMatches=true`, an ambiguous result contains
+an OperationOutcome warning and zero Patient matches. The result limit applies
+after checking for ambiguity. The operation is read-only.
+See [FHIR Patient/$match](https://hl7.org/fhir/R4/patient-operation-match.html).
+
+### Convert HL7 v2 with a mapping
+
+`POST /fhir/$hl7v2-convert` accepts a single UTF-8 ER7 message in FHIR JSON.
+The response contains the generated FHIR resource in `Parameters.return`
+and any diagnostics in `Parameters.outcome`. The operation is read-only.
+In the console, open **Query → HL7 v2** to try the built-in and inline mapping examples.
+
+| Input | FHIR value | Purpose |
+| --- | --- | --- |
+| `message` | `valueString` | Required ER7 message. CR, LF and CRLF segment separators are supported. |
+| `source` | `valueCanonical` | Select a server StructureMap by canonical URL. For a saved resource, append a version such as `\|1.0` to select it explicitly. |
+| `srcMap` | `valueString` | Run an inline FML mapping for this request. Use either `source` or `srcMap`. |
+| `target` | `valueCode` | Optionally require a particular output resource type. A mismatch returns an error. |
+
+Custom maps use the server's FML engine and take
+`http://octofhir.org/StructureDefinition/Hl7v2Message` as their source.
+Its repeating `element` contains the scalar `path` (for example, `PID-3.1.1`),
+one-based segment `occurrence` and field `repetition`, and `presence`
+(`value`, `empty` or `null`). Present positions also carry the original
+`raw` text. A scalar with a supported escape encoding has a decoded `value`.
+The map defines what to extract and which FHIR resource to construct.
+
+```fml
+/// url = 'https://example.test/StructureMap/Er7ToBasic'
+/// name = 'Er7ToBasic'
+uses "http://octofhir.org/StructureDefinition/Hl7v2Message" alias Hl7v2Message as source
+uses "http://hl7.org/fhir/StructureDefinition/Basic" alias Basic as target
+
+group Main(source src : Hl7v2Message, target tgt : Basic) {
+  src -> tgt.code = create('CodeableConcept') as code then {
+    src -> code.text = 'HL7 v2 message' "set-code-text";
+  } "assign-code";
+  src.element as item where path = 'MSH-10.1.1' then {
+    item.value as value -> tgt.id = value "set-id";
+  } "message-id";
+}
+```
+
+#### Built-in ADT to Patient mapping
+
+Omit `source` and `srcMap` to use the built-in mapping for ADT A04 and A08.
+The `return` parameter contains a partial Patient with identity
+fields from PID-3, PID-5, PID-7 and PID-8. It is tagged `SUBSETTED` and can be
+passed to `Patient/$match`. This mapping is also available via `POST /fhir/$hl7v2-to-patient`.
+
+```http
+POST /fhir/$hl7v2-convert
+Content-Type: application/fhir+json
+
+{
+  "resourceType": "Parameters",
+  "parameter": [{
+    "name": "message",
+    "valueString": "MSH|^~\\&|REG|CLINIC|FHIR|LOCAL|202612110900||ADT^A08^ADT_A01|demo-1|P|2.5.1\rPID|1||demo-42^^^HOSP&1.2.3&ISO^MR||Sample^Alex||19920229|F\r"
+  }]
+}
+```
+
+Send a single v2.5.1 message. ISO OIDs and UUIDs in PID-3 assigning authorities
+become identifier system URIs. For a local assigning authority, pass its exact
+name as `namespace` (`valueString`) and its URI as `identifierSystem`
+(`valueUri`). Each PID-3 repetition uses its own authority.
+See the [HL7 PID to Patient mapping](https://hl7.org/fhir/uv/v2mappings/ConceptMap-segment-pid-to-patient.html).
+
 ### $validate
 
 ```bash

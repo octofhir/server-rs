@@ -61,10 +61,13 @@ pub mod fml;
 pub mod graph;
 pub(crate) mod group;
 pub mod handler;
+mod hl7v2_convert;
+mod hl7v2_patient;
 pub mod loader;
 pub mod meta;
 pub mod notifications;
 pub mod params;
+mod patient_match;
 pub mod purge;
 pub mod registry;
 pub mod router;
@@ -228,6 +231,11 @@ pub fn register_core_operations_all(
         "everything".to_string(),
         Arc::new(EverythingOperation::new()),
     );
+    handlers.insert("match".to_string(), Arc::new(patient_match::PatientMatch));
+    handlers.insert(
+        "hl7v2-to-patient".to_string(),
+        Arc::new(hl7v2_patient::Hl7v2ToPatient),
+    );
 
     // Terminology operations
     handlers.insert("expand".to_string(), Arc::new(ExpandOperation::new()));
@@ -375,7 +383,12 @@ pub fn register_core_operations_all(
     // StructureMap/$transform, QuestionnaireResponse/$extract and $convert (FHIR Mapping Language)
     let fml_enabled = fml_config.enabled;
     let (transform, extract, convert) = fml::operations(fml_config);
-    handlers.insert("transform".to_string(), Arc::new(transform));
+    let transform = Arc::new(transform);
+    handlers.insert(
+        "hl7v2-convert".to_string(),
+        Arc::new(hl7v2_convert::Hl7v2Convert::new(transform.clone())),
+    );
+    handlers.insert("transform".to_string(), transform);
     handlers.insert("extract".to_string(), Arc::new(extract));
     handlers.insert("convert".to_string(), Arc::new(convert));
 
@@ -387,6 +400,14 @@ pub fn register_core_operations_all(
     }
 
     handlers
+}
+
+pub(crate) fn register_patient_identity_definitions(registry: &mut OperationRegistry) {
+    if registry.get_type_operation("Patient", "match").is_none() {
+        registry.register(patient_match::definition());
+    }
+    registry.register(hl7v2_patient::definition());
+    registry.register(hl7v2_convert::definition());
 }
 
 /// Bulk operations have distinct standard definitions for their invocation

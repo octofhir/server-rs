@@ -4841,6 +4841,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "octofhir-hl7v2"
+version = "0.1.0"
+source = "git+https://github.com/octofhir/hl7v2.git?rev=57936f08dcc7a2bb63d466f6f9316cfbf3ba06ea#57936f08dcc7a2bb63d466f6f9316cfbf3ba06ea"
+
+[[package]]
 name = "octofhir-notebook"
 version = "0.0.1"
 dependencies = [
@@ -4966,6 +4971,7 @@ dependencies = [
  "octofhir-fhirpath",
  "octofhir-fhirschema",
  "octofhir-graphql",
+ "octofhir-hl7v2",
  "octofhir-notebook",
  "octofhir-notifications",
  "octofhir-search",

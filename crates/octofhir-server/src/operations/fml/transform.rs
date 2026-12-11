@@ -98,13 +98,39 @@ impl TransformOperation {
         Self { runner }
     }
 
+    pub(crate) async fn transform_to_fhir(
+        &self,
+        state: &AppState,
+        context: &OperationContext,
+        params: &Value,
+    ) -> Result<(Value, Vec<String>), OperationError> {
+        self.check_type("StructureMap")?;
+        match self.transform(state, context, None, params).await? {
+            Ran::Done {
+                target,
+                warnings,
+                map,
+                release,
+            } if !targets_other_release(&map, release)
+                && target["resourceType"]
+                    .as_str()
+                    .is_some_and(|name| state.resource_type_set.load().contains(name)) =>
+            {
+                Ok((target, warnings))
+            }
+            _ => Err(OperationError::InvalidParameters(
+                "The map must produce a resource supported by this FHIR release".into(),
+            )),
+        }
+    }
+
     async fn transform(
         &self,
         state: &AppState,
         context: &OperationContext,
         instance: Option<&str>,
         params: &Value,
-    ) -> Result<Value, OperationError> {
+    ) -> Result<Ran, OperationError> {
         let inputs = Inputs::read(params)?;
         if inputs.debug {
             self.runner.allow_debug(context)?;
@@ -178,7 +204,6 @@ impl TransformOperation {
                 debug,
             )
             .await
-            .map(Ran::into_response)
     }
 }
 
@@ -386,7 +411,9 @@ impl OperationHandler for TransformOperation {
         params: &Value,
     ) -> Result<Value, OperationError> {
         self.check_type(resource_type)?;
-        self.transform(state, context, None, params).await
+        self.transform(state, context, None, params)
+            .await
+            .map(Ran::into_response)
     }
 
     async fn handle_instance(
@@ -398,7 +425,9 @@ impl OperationHandler for TransformOperation {
         params: &Value,
     ) -> Result<Value, OperationError> {
         self.check_type(resource_type)?;
-        self.transform(state, context, Some(id), params).await
+        self.transform(state, context, Some(id), params)
+            .await
+            .map(Ran::into_response)
     }
 }
 
@@ -584,9 +613,7 @@ fn failure(error: &MapError, spans: &dyn Fn(Option<&str>, &str) -> Option<Span>)
     ))
 }
 
-/// The result as returned: the resource, or a Binary when it is not a resource of the server's
-/// FHIR version (a logical model, or a map into another release).
-fn returned(map: &StructureMap, release: Release, target: Value) -> Value {
+fn targets_other_release(map: &StructureMap, release: Release) -> bool {
     let target_url = map.group.first().and_then(|group| {
         let input = group.input.iter().find(|input| input.mode == "target")?;
         let name = input.type_name.as_deref()?;
@@ -597,14 +624,19 @@ fn returned(map: &StructureMap, release: Release, target: Value) -> Value {
                 .map_or_else(|| name.to_owned(), |s| s.url.clone()),
         )
     });
-    let other_release = target_url
+    target_url
         .as_deref()
         .and_then(fml_check::definitions::versioned_core)
         .and_then(|prefix| prefix.rsplit('/').next())
         .and_then(Release::from_url_version)
-        .is_some_and(|target| target != release);
+        .is_some_and(|target| target != release)
+}
+
+/// The result as returned: the resource, or a Binary when it is not a resource of the server's
+/// FHIR version (a logical model, or a map into another release).
+fn returned(map: &StructureMap, release: Release, target: Value) -> Value {
     let resource = target.get("resourceType").is_some();
-    if resource && !other_release {
+    if resource && !targets_other_release(map, release) {
         return target;
     }
     let content_type = if resource {

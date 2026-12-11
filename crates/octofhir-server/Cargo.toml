@@ -82,6 +82,7 @@ time = { workspace = true }
 json-patch = { workspace = true }
 octofhir-fhirpath = { workspace = true, features = ["lsp", "sql-on-fhir"] }
 octofhir-fhir-model = { workspace = true }
+octofhir-hl7v2 = { workspace = true }
 octofhir-fhirschema = { workspace = true }
 fhir-toolbox = { workspace = true }
 fhir-diff = { workspace = true }

@@ -1168,6 +1168,7 @@ async fn build_app_with_runtime(
             );
             // SQL on FHIR operations, independent of the IG package download
             crate::operations::sof::register_operation_definitions(&mut registry);
+            crate::operations::register_patient_identity_definitions(&mut registry);
             // FML operations ($transform, SDC $extract)
             crate::operations::fml::register_operation_definitions(&mut registry, cfg.fml.enabled);
             if cfg.fml.enabled {
@@ -1281,6 +1282,7 @@ async fn build_app_with_runtime(
             );
             // SQL on FHIR operations, independent of the IG package download
             crate::operations::sof::register_operation_definitions(&mut registry);
+            crate::operations::register_patient_identity_definitions(&mut registry);
             // FML operations ($transform, SDC $extract)
             crate::operations::fml::register_operation_definitions(&mut registry, cfg.fml.enabled);
             if cfg.fml.enabled {

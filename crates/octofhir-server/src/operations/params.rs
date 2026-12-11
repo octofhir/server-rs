@@ -12,6 +12,25 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+/// Access a singleton operation input without discarding repeated occurrences.
+pub(crate) fn single_parameter<'a>(
+    params: &'a Value,
+    name: &str,
+) -> Result<Option<&'a Value>, super::OperationError> {
+    let mut entries = params["parameter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|parameter| parameter["name"] == name);
+    let entry = entries.next();
+    if entries.next().is_some() {
+        return Err(super::OperationError::InvalidParameters(format!(
+            "Parameter '{name}' must occur at most once"
+        )));
+    }
+    Ok(entry)
+}
+
 /// Operation parameters extracted from an HTTP request.
 ///
 /// Parameters can come from either:

@@ -144,17 +144,6 @@ pub(crate) async fn study_lock(
     Ok(lock)
 }
 
-fn escape_token(value: &str) -> String {
-    let mut result = String::new();
-    for ch in value.chars() {
-        if matches!(ch, '\\' | '|' | ',' | '$') {
-            result.push('\\');
-        }
-        result.push(ch);
-    }
-    result
-}
-
 async fn resolve_patient(
     state: &AppState,
     context: &OperationContext,
@@ -174,7 +163,11 @@ async fn resolve_patient(
     let (system, id) = mapping::patient_identifier(first, config).map_err(dicom_error)?;
     let params = SearchParams::new().with_count(2).with_param(
         "identifier",
-        format!("{}|{}", escape_token(&system), escape_token(&id)),
+        format!(
+            "{}|{}",
+            octofhir_search::parser::escape_search_value(&system),
+            octofhir_search::parser::escape_search_value(&id)
+        ),
     );
     let result = context.search_primary(state, "Patient", &params).await?;
     if result.entries.len() != 1 || result.has_more {

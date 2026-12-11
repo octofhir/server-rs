@@ -24,6 +24,18 @@ pub struct ParsedParameters {
 
 pub struct SearchParameterParser;
 
+/// Escape delimiters in a literal FHIR search value before composing a parameter.
+pub fn escape_search_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, '\\' | ',' | '$' | '|') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 /// Split one FHIR delimiter layer while retaining escapes for inner layers.
 pub(crate) fn split_escaped(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
     let mut escaped = false;
