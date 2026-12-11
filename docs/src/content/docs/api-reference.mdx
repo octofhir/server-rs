@@ -180,6 +180,18 @@ an OperationOutcome warning and zero Patient matches. The result limit applies
 after checking for ambiguity. The operation is read-only.
 See [FHIR Patient/$match](https://hl7.org/fhir/R4/patient-operation-match.html).
 
+For demographic candidates, send a Patient fragment with one name containing a
+given and family name plus a full `birthDate`. Candidate results are graded
+`possible` and require review. The console provides this flow under
+**Query → Patient matches**.
+
+To confirm two records represent the same patient, POST to
+`/fhir/Patient/$link-patients` with `left` and `right` local Patient references,
+`leftVersion` and `rightVersion` as `valueId`, and `confirmed` as
+`valueBoolean: true`. The server checks both reviewed versions and writes
+reciprocal `seealso` links in a FHIR transaction using the caller's permissions.
+See [FHIR Patient link types](https://hl7.org/fhir/R4/codesystem-link-type.html).
+
 ### Convert HL7 v2 with a mapping
 
 `POST /fhir/$hl7v2-convert` accepts a single UTF-8 ER7 message in FHIR JSON.

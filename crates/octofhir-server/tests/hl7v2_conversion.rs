@@ -247,5 +247,87 @@ async fn scenario() {
     let published = &bundles["entry"][0]["resource"];
     assert_eq!(published["entry"][0]["resource"]["resourceType"], "Patient");
     assert_eq!(bundles["entry"].as_array().unwrap().len(), 1);
+    patient_review(&client, endpoint.trim_end_matches("/$hl7v2-convert")).await;
     server.abort();
+}
+
+async fn patient_review(client: &reqwest::Client, base: &str) {
+    let fragment = json!({
+        "resourceType": "Patient",
+        "name": [{"given": ["Synthetic"], "family": "Review"}],
+        "birthDate": "1992-02-29"
+    });
+    let mut patients = Vec::new();
+    for _ in 0..2 {
+        let response = client
+            .post(format!("{base}/Patient"))
+            .json(&fragment)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+        patients.push(response.json::<Value>().await.unwrap());
+    }
+    let matched = client
+        .post(format!("{base}/Patient/$match"))
+        .json(&fragment)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(matched.status(), 200);
+    let matched: Value = matched.json().await.unwrap();
+    assert_eq!(matched["entry"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        matched["entry"][0]["search"]["extension"][0]["valueCode"],
+        "possible"
+    );
+    let left = format!("Patient/{}", patients[0]["id"].as_str().unwrap());
+    let right = format!("Patient/{}", patients[1]["id"].as_str().unwrap());
+    let mut parameters = json!({
+        "resourceType": "Parameters",
+        "parameter": [
+            {"name": "left", "valueReference": {"reference": left}},
+            {"name": "right", "valueReference": {"reference": right}},
+            {"name": "leftVersion", "valueId": patients[0]["meta"]["versionId"]},
+            {"name": "rightVersion", "valueId": patients[1]["meta"]["versionId"]},
+            {"name": "confirmed", "valueBoolean": false}
+        ]
+    });
+    let operation = format!("{base}/Patient/$link-patients");
+    let response = client
+        .post(&operation)
+        .json(&parameters)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    parameters["parameter"][4]["valueBoolean"] = json!(true);
+    let response = client
+        .post(&operation)
+        .json(&parameters)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    for (source, target) in [(&left, &right), (&right, &left)] {
+        let patient: Value = client
+            .get(format!("{base}/{source}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            patient["link"][0],
+            json!({"type":"seealso", "other":{"reference":target}})
+        );
+    }
+    let stale = client
+        .post(&operation)
+        .json(&parameters)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 412);
 }

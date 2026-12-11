@@ -1,4 +1,4 @@
-//! Exact patient identifier matching over the caller's authorized search.
+//! Patient identity matching over the caller's authorized search.
 
 use std::collections::BTreeSet;
 
@@ -85,9 +85,36 @@ fn invalid(message: &str) -> OperationError {
     OperationError::InvalidParameters(message.into())
 }
 
+fn name_part(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && !text.chars().any(char::is_control))
+}
+
+fn demographics(patient: &Value) -> Result<(&str, &str, &str), OperationError> {
+    let date = patient["birthDate"].as_str().filter(|date| {
+        time::Date::parse(
+            date,
+            time::macros::format_description!("[year]-[month]-[day]"),
+        )
+        .is_ok()
+    });
+    let names = patient["name"].as_array().filter(|names| names.len() == 1);
+    let name = names.and_then(|names| names.first());
+    let family = name.and_then(|name| name_part(&name["family"]));
+    let given = name.and_then(|name| name_part(&name["given"][0]));
+    match (family, given, date) {
+        (Some(family), Some(given), Some(date)) => Ok((family, given, date)),
+        _ => Err(invalid(
+            "Provide a family name, given name and full birth date for demographic matching",
+        )),
+    }
+}
+
 fn result_bundle(
     result: SearchResult,
     only_certain: bool,
+    demographic: bool,
     limit: usize,
     base_url: &str,
     request_url: &str,
@@ -95,10 +122,10 @@ fn result_bundle(
     // The authorization search's total and continuation flag are independent of
     // the requested output limit, so count=1 cannot hide an ambiguous match.
     let ambiguous = result.has_more || result.entries.len() > 1 || result.total.unwrap_or(0) > 1;
-    let filtered = ambiguous && only_certain;
+    let filtered = only_certain && (ambiguous || (demographic && !result.entries.is_empty()));
     let mut entries = Vec::new();
     if !filtered {
-        let (grade, score) = if ambiguous {
+        let (grade, score) = if ambiguous || demographic {
             ("possible", 0.5)
         } else {
             ("certain", 1.0)
@@ -128,7 +155,11 @@ fn result_bundle(
                 "issue": [{
                     "severity": "warning",
                     "code": "multiple-matches",
-                    "diagnostics": "More than one visible Patient has the supplied identifiers"
+                    "diagnostics": if demographic {
+                        "Demographic matches require confirmation"
+                    } else {
+                        "More than one visible Patient has the supplied identifiers"
+                    }
                 }]
             },
             "search": {"mode": "outcome"}
@@ -204,13 +235,24 @@ impl OperationHandler for PatientMatch {
             .clamp(1, max_count);
         let mut search = SearchParams::new().with_count(count);
         search.total = Some(TotalMode::Accurate);
-        for token in search_tokens(patient)? {
-            search = search.with_param("identifier", token);
+        let demographic = patient.get("identifier").is_none()
+            || patient["identifier"].as_array().is_some_and(Vec::is_empty);
+        if demographic {
+            let (family, given, birth_date) = demographics(patient)?;
+            search = search
+                .with_param("family:exact", escape_search_value(family))
+                .with_param("given:exact", escape_search_value(given))
+                .with_param("birthdate", birth_date);
+        } else {
+            for token in search_tokens(patient)? {
+                search = search.with_param("identifier", token);
+            }
         }
         let result = context.search(state, "Patient", &search).await?;
         Ok(result_bundle(
             result,
             only_certain,
+            demographic,
             count as usize,
             &state.fhir_base_url(),
             context.request_url(),
@@ -256,13 +298,13 @@ mod tests {
         };
         let url = "https://example.test/fhir";
         let link = "https://example.test/fhir/Patient/$match";
-        let possible = result_bundle(result.clone(), false, 1, url, link);
+        let possible = result_bundle(result.clone(), false, false, 1, url, link);
         assert_eq!(
             possible["entry"][0]["search"]["extension"][0]["valueCode"],
             "possible"
         );
         assert_eq!(possible["total"], 2);
-        let certain_only = result_bundle(result, true, 1, url, link);
+        let certain_only = result_bundle(result, true, false, 1, url, link);
         assert_eq!(certain_only["total"], 0);
         assert_eq!(certain_only["entry"][0]["search"]["mode"], "outcome");
     }

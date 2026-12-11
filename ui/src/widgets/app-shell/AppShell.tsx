@@ -113,6 +113,7 @@ const NAV: NavSection[] = [
       { id: "cql", label: "CQL", icon: Sigma, path: "/cql", goKey: "q" },
       { id: "fml", label: "FML", icon: Shuffle, path: "/fml", goKey: "k" },
       { id: "hl7v2", label: "HL7 v2", icon: ListTree, path: "/hl7v2" },
+      { id: "patient-matches", label: "Patient matches", icon: Users, path: "/patient-matches" },
       { id: "views", label: "Views", icon: Table, path: "/viewdefinition", goKey: "v" },
       { id: "terminology", label: "Terminology", icon: BookOpen, path: "/terminology", goKey: "t" },
       { id: "validation", label: "Validation", icon: ListChecks, path: "/validation", goKey: "x" },

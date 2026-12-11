@@ -68,6 +68,7 @@ pub mod loader;
 pub mod meta;
 pub mod notifications;
 pub mod params;
+mod patient_link;
 mod patient_match;
 pub mod purge;
 pub mod registry;
@@ -233,6 +234,7 @@ pub fn register_core_operations_all(
         Arc::new(EverythingOperation::new()),
     );
     handlers.insert("match".to_string(), Arc::new(patient_match::PatientMatch));
+    handlers.insert("link-patients".into(), Arc::new(patient_link::PatientLink));
     handlers.insert(
         "hl7v2-to-patient".to_string(),
         Arc::new(hl7v2_patient::Hl7v2ToPatient),
@@ -407,6 +409,7 @@ pub(crate) fn register_patient_identity_definitions(registry: &mut OperationRegi
     if registry.get_type_operation("Patient", "match").is_none() {
         registry.register(patient_match::definition());
     }
+    registry.register(patient_link::definition());
     registry.register(hl7v2_patient::definition());
     registry.register(hl7v2_convert::definition());
 }

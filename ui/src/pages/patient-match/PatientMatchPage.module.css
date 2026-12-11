@@ -1,0 +1,32 @@
+.workspace {
+  overflow: auto;
+}
+
+.filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  align-items: end;
+  gap: var(--octo-spacing-md);
+}
+
+.results {
+  border-collapse: collapse;
+  width: 100%;
+  margin: var(--octo-spacing-md) 0;
+  font-size: 14px;
+}
+
+.results th,
+.results td {
+  border-bottom: 1px solid var(--octo-border-subtle);
+  padding: var(--octo-spacing-sm);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.confirmation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--octo-spacing-md);
+}
