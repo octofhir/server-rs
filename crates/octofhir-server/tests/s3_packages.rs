@@ -13,7 +13,7 @@ use aws_sigv4::{
 use octofhir_config::ConfigurationManager;
 use octofhir_server::{
     AppConfig, PostgresStorageConfig, build_app, canonical,
-    config::{PackageSpec, S3PackageSource},
+    config::{BinaryS3Config, PackageSpec, S3PackageSource},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -213,6 +213,11 @@ async fn child() {
     let mut config = AppConfig::default();
     config.fhir.version = "R4B".into();
     config.storage_providers=vec![serde_json::from_value(json!({"id":"test-rustfs","endpoint":endpoint,"allowHttp":true,"credentials":{"type":"stored","accessKeyId":std::env::var("IG_TEST_ACCESS_KEY").unwrap(),"secretAccessKey":std::env::var("IG_TEST_SECRET_KEY").unwrap()}})).unwrap()];
+    config.files.s3 = Some(BinaryS3Config {
+        provider: "test-rustfs".into(),
+        bucket: "private-igs".into(),
+        max_bytes: 4 * 1024 * 1024,
+    });
     config.server.outbound_allowlist.push("127.0.0.1".into());
     config.storage.postgres = Some(PostgresStorageConfig {
         url: Some(database),
@@ -268,6 +273,67 @@ async fn child() {
     let base = format!("http://{}/fhir", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
+    let bytes: Vec<u8> = (0..3 * 1024 * 1024)
+        .map(|index| (index % 241) as u8)
+        .collect();
+    let uploaded = client
+        .post(format!("{base}/Binary"))
+        .header("Content-Type", "application/octet-stream")
+        .body(bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), 201, "{}", uploaded.text().await.unwrap());
+    let location = uploaded.headers()["location"].to_str().unwrap().to_owned();
+    let relative = location.split_once("/fhir/").unwrap().1;
+    let read = format!("{base}/{}", relative.split("/_history/").next().unwrap());
+    let metadata: Value = client
+        .get(&read)
+        .query(&[("_summary", "true")])
+        .header("Accept", "application/fhir+json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(metadata["contentType"], "application/octet-stream");
+    assert!(metadata.get("data").is_none());
+    let encoded: Value = client
+        .get(&read)
+        .header("Accept", "application/fhir+json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    use base64::Engine as _;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded["data"].as_str().unwrap())
+            .unwrap(),
+        bytes
+    );
+    for url in [read, format!("{base}/{relative}")] {
+        let native = client
+            .get(url)
+            .header("Accept", "application/octet-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(native.status(), 200);
+        assert_eq!(native.content_length(), Some(bytes.len() as u64));
+        assert_eq!(&native.bytes().await.unwrap()[..], bytes.as_slice());
+    }
+    let oversized = client
+        .post(format!("{base}/Binary"))
+        .header("Content-Type", "application/octet-stream")
+        .body(vec![0u8; 4 * 1024 * 1024 + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
     let valid = json!({"resourceType":"Patient","meta":{"profile":[PROFILE]},"identifier":[{"system":"http://fhir.ru/core/systems/snils","value":"123-456-789 00","type":{"coding":[{"code":"SB"}]}}]});
     let response = client
         .post(format!("{base}/Patient"))

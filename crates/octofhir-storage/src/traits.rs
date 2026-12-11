@@ -478,6 +478,17 @@ pub trait FhirStorage: Send + Sync {
 /// ```
 #[async_trait]
 pub trait Transaction: Send + Sync {
+    async fn save_binary_object(
+        &mut self,
+        _binary_id: &str,
+        _version_id: &str,
+        _object: &crate::BinaryObject,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::transaction_error(
+            "Atomic Binary objects are unsupported",
+        ))
+    }
+
     /// Read an exact retained revision on the checked-out connection, including
     /// revisions created earlier in this transaction.
     async fn vread(

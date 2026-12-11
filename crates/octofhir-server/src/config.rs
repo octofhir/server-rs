@@ -83,6 +83,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub hl7v2: Hl7v2Config,
 
+    #[serde(default)]
+    pub files: FilesConfig,
+
     /// FHIR Subscriptions (topic-based notifications)
     #[serde(default)]
     pub subscriptions: SubscriptionsConfig,
@@ -103,6 +106,13 @@ impl AppConfig {
         let egress = crate::egress::EgressPolicy::from_server_config(&self.server)?;
         self.dicom.validate(&egress, &self.fhir.version)?;
         self.hl7v2.validate(self.fml.enabled)?;
+        if let Some(s3) = &self.files.s3 {
+            crate::storage_providers::model::validate_id(&s3.provider)?;
+            crate::storage_providers::model::validate_bucket(&s3.bucket)?;
+            if !(1..=5_000_000_000).contains(&s3.max_bytes) {
+                return Err("files.s3.max_bytes must be between 1 and 5000000000".into());
+            }
+        }
         if let Some(s3) = &self.bulk_export.s3 {
             s3.validate()?;
         }
@@ -1855,6 +1865,24 @@ impl Default for SqlOnFhirConfig {
             viewdefinition_export: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FilesConfig {
+    pub s3: Option<BinaryS3Config>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinaryS3Config {
+    pub provider: String,
+    pub bucket: String,
+    #[serde(default = "default_binary_s3_max_bytes")]
+    pub max_bytes: u64,
+}
+
+fn default_binary_s3_max_bytes() -> u64 {
+    256 * 1024 * 1024
 }
 
 /// Routes for `$hl7v2-convert` with `auto=true`.

@@ -70,11 +70,11 @@ pub use traits::{
     FhirStorage, StorageCapabilities, Transaction,
 };
 pub use types::{
-    DeletedResource, HistoryEntry, HistoryMethod, HistoryParams, HistoryResult, IncludeLimits,
-    IncludeVisibility, ProposedResource, RawHistoryEntry, RawHistoryResult, RawSearchAuthorization,
-    RawSearchDebug, RawSearchResult, RawSnapshotPredicate, RawStoredResource, RawUpdatedResource,
-    SearchConstraint, SearchParams, SearchResult, SortParam, StoredResource, TotalMode,
-    TransactionWriteMetadata, UpdatedResource,
+    BinaryObject, DeletedResource, HistoryEntry, HistoryMethod, HistoryParams, HistoryResult,
+    IncludeLimits, IncludeVisibility, ProposedResource, RawHistoryEntry, RawHistoryResult,
+    RawSearchAuthorization, RawSearchDebug, RawSearchResult, RawSnapshotPredicate,
+    RawStoredResource, RawUpdatedResource, SearchConstraint, SearchParams, SearchResult, SortParam,
+    StoredResource, TotalMode, TransactionWriteMetadata, UpdatedResource,
 };
 
 /// Type alias for a storage result.

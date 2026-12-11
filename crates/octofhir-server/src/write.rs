@@ -193,6 +193,27 @@ impl PreparedWrite {
         result
     }
 
+    pub(crate) async fn run_binary_create(
+        &self,
+        state: &AppState,
+        candidate: &Value,
+        references: &LocalReferenceSet,
+        object: &octofhir_storage::BinaryObject,
+    ) -> Result<WriteResult, WriteError> {
+        let mut tx = state.storage.begin_transaction().await?;
+        let result = self
+            .apply(state, &mut *tx, Some(candidate), references, None)
+            .await?;
+        let stored = result
+            .stored
+            .as_ref()
+            .ok_or_else(|| ApiError::internal("Binary create returned no resource"))?;
+        tx.save_binary_object(&stored.id, &stored.version_id, object)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
     pub(crate) async fn conditional(
         &self,
         state: &AppState,

@@ -11,7 +11,7 @@ use octofhir_api::{ApiError, OperationOutcome};
 use serde::Deserialize;
 
 pub(crate) struct NativeBinary {
-    content_type: HeaderValue,
+    pub(crate) content_type: HeaderValue,
     data: String,
 }
 
@@ -53,6 +53,7 @@ pub(crate) fn negotiate(
     resource_json: &str,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
+    external: bool,
 ) -> Result<Option<NativeBinary>, ApiError> {
     if let Some(format) = params.get("_format") {
         let fhir_json = format.parse::<Mime>().is_ok_and(|media| {
@@ -80,8 +81,11 @@ pub(crate) fn negotiate(
         "*/*" => Some(0),
         _ => None,
     });
-    let payload: BinaryPayload = serde_json::from_str(resource_json)
+    let mut payload: BinaryPayload = serde_json::from_str(resource_json)
         .map_err(|_| ApiError::internal("Invalid stored Binary resource"))?;
+    if external && payload.data.is_none() {
+        payload.data = Some(String::new());
+    }
     if let Some((content_type, data)) = payload.content_type.zip(payload.data)
         && let Ok(media) = content_type.parse::<Mime>()
     {
@@ -203,26 +207,38 @@ impl NativeBinary {
         let bytes = STANDARD
             .decode(self.data)
             .map_err(|_| ApiError::internal("Invalid base64 in stored Binary data"))?;
-        let mut response = Response::new(Body::from(bytes));
-        *response.headers_mut() = headers;
-        let headers = response.headers_mut();
-        headers.insert(header::CONTENT_TYPE, self.content_type);
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        // A Binary can contain user-authored HTML or SVG. Its scripts run with an opaque origin.
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
+        Ok(native_response(
+            headers,
+            self.content_type,
+            Body::from(bytes),
+        ))
+    }
+}
+
+pub(crate) fn native_response(
+    headers: HeaderMap,
+    content_type: HeaderValue,
+    body: Body,
+) -> Response {
+    let mut response = Response::new(body);
+    *response.headers_mut() = headers;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    // A Binary can contain user-authored HTML or SVG. Its scripts run with an opaque origin.
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
                  style-src 'unsafe-inline'; img-src data:; frame-src 'self'; \
                  base-uri 'none'; form-action 'none'",
-            ),
-        );
-        response.extensions_mut().insert(NativeBinaryResponse);
-        Ok(response)
-    }
+        ),
+    );
+    response.extensions_mut().insert(NativeBinaryResponse);
+    response
 }
 
 #[cfg(test)]
@@ -234,7 +250,7 @@ mod tests {
         let resource = json!({"contentType": content_type, "data": "PGgxPng8L2gxPg=="});
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, accept.parse().unwrap());
-        negotiate(&resource.to_string(), &headers, &HashMap::new())
+        negotiate(&resource.to_string(), &headers, &HashMap::new(), false)
     }
 
     #[test]
@@ -311,9 +327,13 @@ mod tests {
             HeaderValue::from_static("application/octet-stream"),
         )]);
         let params = HashMap::from([("_format".into(), "application/json".into())]);
-        assert!(negotiate(resource, &headers, &params).unwrap().is_none());
+        assert!(
+            negotiate(resource, &headers, &params, false)
+                .unwrap()
+                .is_none()
+        );
 
-        let response = negotiate(resource, &headers, &HashMap::new())
+        let response = negotiate(resource, &headers, &HashMap::new(), false)
             .unwrap()
             .unwrap()
             .into_response(HeaderMap::new())

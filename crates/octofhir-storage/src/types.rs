@@ -63,6 +63,16 @@ pub struct RawStoredResource {
     pub created_at: OffsetDateTime,
 }
 
+/// The server-owned object for one immutable Binary revision.
+#[derive(Debug, Clone)]
+pub struct BinaryObject {
+    pub provider: String,
+    pub bucket: String,
+    pub key: String,
+    pub size: i64,
+    pub etag: Option<String>,
+}
+
 impl StoredResource {
     /// Creates a new `StoredResource`.
     #[must_use]

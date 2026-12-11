@@ -1351,7 +1351,18 @@ pub async fn create_resource(
     Path(resource_type): Path<String>,
     authorization: Option<Extension<crate::write::AuthorizedWrite>>,
     headers: HeaderMap,
-    Json(mut payload): Json<Value>,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    create_resource_with_object(state, resource_type, authorization, headers, payload, None).await
+}
+
+pub(crate) async fn create_resource_with_object(
+    state: crate::server::AppState,
+    resource_type: String,
+    authorization: Option<Extension<crate::write::AuthorizedWrite>>,
+    headers: HeaderMap,
+    mut payload: Value,
+    object: Option<octofhir_storage::BinaryObject>,
 ) -> Result<Response, ApiError> {
     // Create ignores client identity before content validation as well as storage.
     if let Some(object) = payload.as_object_mut() {
@@ -1383,7 +1394,7 @@ pub async fn create_resource(
     // multi-statement transaction: one pool statement checks references, one
     // inserts. The locking protocol below pins a connection for 5+ round trips
     // per write, which under load turns the pool into the bottleneck.
-    let fast_path = authorization.is_none() && condition.is_none();
+    let fast_path = authorization.is_none() && condition.is_none() && object.is_none();
     let authorization = authorization.map(|Extension(authorization)| authorization.0);
     let write = if fast_path {
         None
@@ -1459,10 +1470,16 @@ pub async fn create_resource(
                     .await?
                 }
             };
-            match write
-                .run(&state, Some(&payload), &local_references, None, true)
-                .await
-            {
+            let result = if let Some(object) = &object {
+                write
+                    .run_binary_create(&state, &payload, &local_references, object)
+                    .await
+            } else {
+                write
+                    .run(&state, Some(&payload), &local_references, None, true)
+                    .await
+            };
+            match result {
                 Ok(result) => {
                     let created = result.created;
                     (result.into_raw(), created)
@@ -1788,6 +1805,7 @@ pub async fn read_resource(
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
+    context: Option<crate::operations::OperationContext>,
 ) -> Result<Response, ApiError> {
     if !state.resource_type_set.load().contains(&resource_type) {
         return Err(ApiError::not_found(format!(
@@ -1847,7 +1865,7 @@ pub async fn read_resource(
                     .authorize(&state, &body)
                     .await?;
             }
-            snapshot_read_response(&stored, &headers, &params)
+            snapshot_read_response(&state, &stored, &headers, &params, context.as_ref()).await
         }
         None => Err(ApiError::not_found(format!(
             "{resource_type} with id '{id}' not found"
@@ -1863,6 +1881,7 @@ pub async fn vread_resource(
     Path((resource_type, id, version_id)): Path<(String, String, String)>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
+    context: crate::operations::OperationContext,
 ) -> Result<impl IntoResponse, ApiError> {
     if !state.resource_type_set.load().contains(&resource_type) {
         return Err(ApiError::not_found(format!(
@@ -1889,7 +1908,7 @@ pub async fn vread_resource(
             if snapshot.method == octofhir_storage::HistoryMethod::Delete {
                 return Err(ApiError::gone("Requested revision records a deletion"));
             }
-            snapshot_read_response(&stored, &headers, &params)
+            snapshot_read_response(&state, &stored, &headers, &params, Some(&context)).await
         }
         Ok(None) => Err(ApiError::not_found(format!(
             "{resource_type}/{id}/_history/{version_id} not found"
@@ -1898,14 +1917,26 @@ pub async fn vread_resource(
     }
 }
 
-fn snapshot_read_response(
+async fn snapshot_read_response(
+    state: &crate::server::AppState,
     stored: &octofhir_storage::RawStoredResource,
     request_headers: &HeaderMap,
     params: &HashMap<String, String>,
+    context: Option<&crate::operations::OperationContext>,
 ) -> Result<Response, ApiError> {
     let is_binary = stored.resource_type == "Binary";
+    let object = if is_binary {
+        crate::binary_s3::find(state, stored).await?
+    } else {
+        None
+    };
     let native = if is_binary {
-        crate::binary::negotiate(&stored.resource_json, request_headers, params)?
+        crate::binary::negotiate(
+            &stored.resource_json,
+            request_headers,
+            params,
+            object.is_some(),
+        )?
     } else {
         None
     };
@@ -1917,17 +1948,40 @@ fn snapshot_read_response(
             header::HeaderValue::from_static("private, no-cache"),
         );
     }
+    let include_data = params
+        .get("_summary")
+        .is_none_or(|value| matches!(value.as_str(), "false" | "data"))
+        && params
+            .get("_elements")
+            .is_none_or(|value| value.split(',').any(|field| field.trim() == "data"));
+    if object.is_some() && (native.is_some() || include_data) {
+        let context = context
+            .ok_or_else(|| ApiError::forbidden("Binary object requires a FHIR read context"))?;
+        crate::binary_s3::read_context(state, context, stored, &mut headers).await?;
+    }
     if snapshot_not_modified(request_headers, &stored.version_id, stored.last_updated) {
         return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
     }
     if let Some(native) = native {
+        if let Some(object) = &object {
+            return crate::binary_s3::download(state, object, headers, native.content_type).await;
+        }
         return native.into_response(headers);
     }
 
-    let body = match apply_result_params_to_resource(&stored.resource_json, params)? {
-        Some(filtered) => Body::from(filtered),
-        None => Body::from(stored.resource_json.clone()),
-    };
+    let filtered = apply_result_params_to_resource(&stored.resource_json, params)?;
+    if let Some(object) = &object
+        && include_data
+    {
+        return crate::binary_s3::download_json(
+            state,
+            object,
+            headers,
+            filtered.as_deref().unwrap_or(&stored.resource_json),
+        )
+        .await;
+    }
+    let body = Body::from(filtered.unwrap_or_else(|| stored.resource_json.clone()));
     headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/fhir+json; charset=utf-8"),
@@ -10354,6 +10408,7 @@ pub async fn internal_read_resource(
             Path((resource_type, id)),
             headers,
             Query(query_params),
+            None,
         )
         .await
         .map(IntoResponse::into_response);

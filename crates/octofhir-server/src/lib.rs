@@ -13,6 +13,7 @@ pub mod async_jobs;
 pub mod audit;
 mod authorization;
 mod binary;
+mod binary_s3;
 pub mod bootstrap;
 // pub mod automations;
 mod bundle_references;

@@ -75,6 +75,27 @@ async fn ensure_txid(
 
 #[async_trait]
 impl Transaction for PostgresTransaction {
+    async fn save_binary_object(
+        &mut self,
+        binary_id: &str,
+        version_id: &str,
+        object: &octofhir_storage::BinaryObject,
+    ) -> Result<(), StorageError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard
+            .as_deref_mut()
+            .ok_or_else(|| StorageError::transaction_error("Transaction already completed"))?;
+        sqlx_core::query::query(
+            "INSERT INTO binary_objects (binary_id, version_id, provider, bucket, object_key, size, etag)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(binary_id).bind(version_id).bind(&object.provider).bind(&object.bucket)
+        .bind(&object.key).bind(object.size).bind(&object.etag)
+        .execute(&mut **tx).await
+        .map_err(|_| StorageError::transaction_error("Cannot record S3 Binary object"))?;
+        Ok(())
+    }
+
     async fn vread(
         &self,
         resource_type: &str,

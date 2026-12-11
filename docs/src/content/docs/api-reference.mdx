@@ -113,6 +113,31 @@ Removing history needs an administrator. See [FHIR R6](/server-rs/fhir-r6/#new-i
 GET /fhir/{resourceType}/{id}/_history/{versionId}
 ```
 
+### Stream Binary content through S3
+
+Configure a private bucket on a registered `StorageProvider`.
+
+```toml
+[files.s3]
+provider = "clinical-store"
+bucket = "clinical-files"
+max_bytes = 268435456
+```
+
+Send raw bytes to `POST /fhir/Binary` with their MIME type, such as
+`Content-Type: application/pdf`. Optionally provide the local reference
+`X-Security-Context: Patient/example`. The server spools the upload in bounded
+chunks, signs the S3 request, and stores the Binary revision and object
+association in one PostgreSQL transaction.
+
+Read the resource or its version with `Accept: application/pdf` to stream its
+native bytes. Use `Accept: application/fhir+json` for streamed base64 in
+`Binary.data` or `_summary=true` for metadata. A configured security context
+requires access to the referenced resource when downloading bytes.
+Keep stored objects available while their Binary revisions are retained.
+Failed metadata writes may leave unreferenced objects in the bucket.
+See [FHIR Binary REST behavior](https://hl7.org/fhir/R4/binary.html#rest).
+
 ## Bundle Operations
 
 ### Transaction

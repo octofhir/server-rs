@@ -15,7 +15,7 @@
 
 use axum::{
     Extension, Json,
-    extract::{Path, Query, RawQuery, State},
+    extract::{FromRequest, Path, Query, RawQuery, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -483,8 +483,26 @@ pub async fn merged_root_post_handler(
     Path(param): Path<String>,
     headers: HeaderMap,
     Query(query_params): Query<Vec<(String, String)>>,
-    body: axum::body::Bytes,
+    request: Request,
 ) -> Result<Response, ApiError> {
+    if param == "Binary"
+        && let Some(config) = state.config.files.s3.clone()
+        && crate::binary_s3::upload_content_type(&headers).is_some()
+    {
+        return crate::binary_s3::upload(
+            state.0,
+            context,
+            authorization,
+            &config,
+            headers,
+            request.into_body(),
+        )
+        .await;
+    }
+    let body = match axum::body::Bytes::from_request(request, &state.0).await {
+        Ok(body) => body,
+        Err(error) => return Ok(error.into_response()),
+    };
     if is_operation(&param) {
         // Parse body as JSON for operation (empty body → null)
         let value: serde_json::Value = if body.is_empty() {
@@ -532,6 +550,7 @@ pub async fn merged_type_get_handler(
             Path((resource_type, param)),
             headers,
             Query(query_params.into_iter().collect()),
+            Some(context),
         )
         .await?;
         Ok(result.into_response())

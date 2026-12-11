@@ -478,6 +478,17 @@ impl Transaction for EventedTransaction {
             .await
     }
 
+    async fn save_binary_object(
+        &mut self,
+        binary_id: &str,
+        version_id: &str,
+        object: &crate::BinaryObject,
+    ) -> Result<(), StorageError> {
+        self.inner
+            .save_binary_object(binary_id, version_id, object)
+            .await
+    }
+
     async fn save_dicom_manifest(
         &mut self,
         manifest: &crate::DicomManifest,
