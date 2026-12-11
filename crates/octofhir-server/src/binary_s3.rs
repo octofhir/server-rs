@@ -317,9 +317,10 @@ pub(crate) async fn download_json(
     state: &AppState,
     object: &BinaryObject,
     mut headers: HeaderMap,
-    metadata: &str,
+    metadata: &[u8],
 ) -> Result<Response, ApiError> {
-    let metadata = metadata
+    let metadata = std::str::from_utf8(metadata)
+        .map_err(|_| ApiError::internal("Invalid stored Binary JSON"))?
         .trim_end()
         .strip_suffix('}')
         .ok_or_else(|| ApiError::internal("Invalid stored Binary JSON"))?;

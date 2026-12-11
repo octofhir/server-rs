@@ -1977,11 +1977,16 @@ async fn snapshot_read_response(
             state,
             object,
             headers,
-            filtered.as_deref().unwrap_or(&stored.resource_json),
+            filtered
+                .as_deref()
+                .unwrap_or(stored.resource_json.as_bytes()),
         )
         .await;
     }
-    let body = Body::from(filtered.unwrap_or_else(|| stored.resource_json.clone()));
+    let body = match filtered {
+        Some(filtered) => Body::from(filtered),
+        None => Body::from(stored.resource_json.clone()),
+    };
     headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/fhir+json; charset=utf-8"),
