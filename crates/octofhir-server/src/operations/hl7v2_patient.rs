@@ -49,11 +49,11 @@ pub(crate) fn definition() -> OperationDefinition {
     }
 }
 
-fn invalid(message: impl Into<String>) -> OperationError {
+pub(super) fn invalid(message: impl Into<String>) -> OperationError {
     OperationError::InvalidParameters(message.into())
 }
 
-fn scalar(value: WireValue<'_>, field: &str) -> Result<Option<String>, OperationError> {
+pub(super) fn scalar(value: WireValue<'_>, field: &str) -> Result<Option<String>, OperationError> {
     if value.presence() != Presence::Value {
         return Ok(None);
     }
@@ -68,11 +68,15 @@ fn scalar(value: WireValue<'_>, field: &str) -> Result<Option<String>, Operation
     Ok(Some(value))
 }
 
-fn component(field: WireValue<'_>, repetition: usize, component: usize) -> WireValue<'_> {
+pub(super) fn component(
+    field: WireValue<'_>,
+    repetition: usize,
+    component: usize,
+) -> WireValue<'_> {
     field.child(repetition).child(component)
 }
 
-fn issuer_system(
+pub(super) fn issuer_system(
     cx: WireValue<'_>,
     local_authority: Option<(&str, &str)>,
 ) -> Result<String, OperationError> {
@@ -234,6 +238,22 @@ pub(super) fn input_string<'a>(
         .transpose()
 }
 
+pub(super) fn local_authority(params: &Value) -> Result<Option<(&str, &str)>, OperationError> {
+    let namespace = input_string(params, "namespace", "valueString")?;
+    let system = input_string(params, "identifierSystem", "valueUri")?;
+    match (namespace, system) {
+        (Some(namespace), Some(system))
+            if !system.chars().any(char::is_whitespace) && url::Url::parse(system).is_ok() =>
+        {
+            Ok(Some((namespace, system)))
+        }
+        (None, None) => Ok(None),
+        _ => Err(invalid(
+            "Provide both namespace and an absolute identifierSystem URI",
+        )),
+    }
+}
+
 #[async_trait]
 impl OperationHandler for Hl7v2ToPatient {
     fn code(&self) -> &str {
@@ -255,22 +275,7 @@ impl OperationHandler for Hl7v2ToPatient {
         }
         let message = input_string(params, "message", "valueString")?
             .ok_or_else(|| invalid("Provide a 'message' parameter containing HL7 v2 ER7"))?;
-        let namespace = input_string(params, "namespace", "valueString")?;
-        let system = input_string(params, "identifierSystem", "valueUri")?;
-        let local_authority = match (namespace, system) {
-            (Some(namespace), Some(system))
-                if !system.chars().any(char::is_whitespace) && url::Url::parse(system).is_ok() =>
-            {
-                Some((namespace, system))
-            }
-            (None, None) => None,
-            _ => {
-                return Err(invalid(
-                    "Provide both namespace and an absolute identifierSystem URI",
-                ));
-            }
-        };
-        let patient = project_patient(message, local_authority)?;
+        let patient = project_patient(message, local_authority(params)?)?;
         Ok(json!({
             "resourceType": "Parameters",
             "parameter": [

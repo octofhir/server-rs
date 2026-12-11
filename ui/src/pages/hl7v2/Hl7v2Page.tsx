@@ -13,6 +13,14 @@ const SAMPLE_MESSAGE = [
   "PID|1||demo-42^^^HOSP&1.2.3&ISO^MR||Sample^Alex||19920229|F",
 ].join("\n");
 
+const SAMPLE_ORU = [
+  "MSH|^~\\&|LAB|CLINIC|FHIR|LOCAL|202612110900||ORU^R01^ORU_R01|oru-demo-1|P|2.5.1",
+  "PID|1||demo-42^^^HOSP&1.2.3&ISO^MR||Sample^Alex",
+  ["OBR", "1", "", "order-demo", "24323-8^Metabolic panel^LN", "", "", "20261211090000+0000", ...Array(17).fill(""), "F"].join("|"),
+  "OBX|1|NM|2823-3^Potassium^LN||4.5|mmol/L^millimoles per liter^UCUM|||||F",
+  "OBX|2|ST|48767-8^Annotation comment^LN||Synthetic test result||||||F",
+].join("\n");
+
 const SAMPLE_MAP = `/// url = 'https://example.test/StructureMap/Er7ToBasic'
 /// name = 'Er7ToBasic'
 uses "http://octofhir.org/StructureDefinition/Hl7v2Message" alias Hl7v2Message as source
@@ -29,6 +37,7 @@ group Main(source src : Hl7v2Message, target tgt : Basic) {
 
 const MAPPINGS = [
   { value: "patient", label: "Built-in ADT to Patient" },
+  { value: "oru", label: "Built-in ORU to DiagnosticReport and Observations" },
   { value: "auto", label: "Automatic from message header" },
   { value: "stored", label: "Server StructureMap" },
   { value: "inline", label: "Inline FML" },
@@ -99,15 +108,16 @@ export function Hl7v2Page() {
     },
   });
   const errors = run.error instanceof HttpError ? diagnostics(run.error.response.data) : [];
+  const builtIn = mode === "patient" || mode === "oru";
   const incomplete = !message.trim()
     || (mode === "stored" && !canonical.trim())
     || (mode === "inline" && !fml.trim())
-    || (mode === "patient" && Boolean(namespace.trim()) !== Boolean(system.trim()));
+    || (builtIn && Boolean(namespace.trim()) !== Boolean(system.trim()));
 
   function convert() {
     const parameter: Record<string, string | boolean>[] = [{ name: "message", valueString: message }];
-    if (mode === "patient") {
-      parameter.push({ name: "target", valueCode: "Patient" });
+    if (builtIn) {
+      parameter.push({ name: "target", valueCode: mode === "oru" ? "Bundle" : "Patient" });
       if (namespace.trim() && system.trim()) {
         parameter.push(
           { name: "namespace", valueString: namespace.trim() },
@@ -140,13 +150,16 @@ export function Hl7v2Page() {
             value={mode}
             onChange={(value) => {
               if (!value || value === mode) return;
+              if (message === SAMPLE_MESSAGE || message === SAMPLE_ORU) {
+                setMessage(value === "oru" ? SAMPLE_ORU : SAMPLE_MESSAGE);
+              }
               setMode(value);
               setTarget(value === "inline" ? "Basic" : null);
               run.reset();
             }}
             disabled={run.isPending}
           />
-          {mode === "patient" ? (
+          {builtIn ? (
             <div className={classes.fields}>
               <TextInput label="Assigning authority namespace" value={namespace} onChange={setNamespace} placeholder="Optional" />
               <TextInput label="Identifier system URI" value={system} onChange={setSystem} placeholder="Optional" />
@@ -192,7 +205,7 @@ export function Hl7v2Page() {
             </label>
           )}
           <div className={classes.actions}>
-            <Button type="button" size="sm" variant="subtle" onClick={() => setMessage(SAMPLE_MESSAGE)}>Load sample message</Button>
+            <Button type="button" size="sm" variant="subtle" onClick={() => setMessage(mode === "oru" ? SAMPLE_ORU : SAMPLE_MESSAGE)}>Load sample message</Button>
             <Button type="submit" size="sm" disabled={incomplete} loading={run.isPending}>
               <Button.Icon side="left"><Play size={14} /></Button.Icon>
               Convert

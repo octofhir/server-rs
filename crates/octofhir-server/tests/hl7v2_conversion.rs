@@ -129,5 +129,49 @@ async fn scenario() {
         response["parameter"][0]["resource"]["resourceType"],
         "Patient"
     );
+    let obr = [
+        "OBR",
+        "1",
+        "",
+        "order-demo",
+        "24323-8^Metabolic panel^LN",
+        "",
+        "",
+        "20261211090000+0000",
+    ]
+    .into_iter()
+    .chain(std::iter::repeat_n("", 17))
+    .chain(["F"])
+    .collect::<Vec<_>>()
+    .join("|");
+    let oru = [
+        "MSH|^~\\&|LAB|CLINIC|FHIR|LOCAL|202612110900||ORU^R01^ORU_R01|oru-demo-1|P|2.5.1",
+        "PID|1||demo-42^^^HOSP&1.2.3&ISO^MR||Sample^Alex",
+        &obr,
+        "OBX|1|NM|2823-3^Potassium^LN||4.5|mmol/L^millimoles per liter^UCUM|||||F",
+    ]
+    .join("\r");
+    let bundle_target = json!({"name": "target", "valueCode": "Bundle"});
+    let response = convert(&oru, std::slice::from_ref(&bundle_target))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response: Value = response.json().await.unwrap();
+    let entries = &response["parameter"][0]["resource"]["entry"];
+    assert_eq!(entries[0]["resource"]["valueQuantity"]["value"], 4.5);
+    assert_eq!(
+        entries[0]["resource"]["subject"]["identifier"]["value"],
+        "demo-42"
+    );
+    assert_eq!(entries[1]["resource"]["resourceType"], "DiagnosticReport");
+    assert_eq!(
+        entries[1]["resource"]["result"][0]["reference"],
+        entries[0]["fullUrl"]
+    );
+    let repeated = oru.replace("|4.5|", "|4.5~4.6|");
+    assert_eq!(
+        convert(&repeated, &[bundle_target]).await.unwrap().status(),
+        400
+    );
     server.abort();
 }

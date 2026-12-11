@@ -62,6 +62,7 @@ pub mod graph;
 pub(crate) mod group;
 pub mod handler;
 mod hl7v2_convert;
+mod hl7v2_oru;
 mod hl7v2_patient;
 pub mod loader;
 pub mod meta;

@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use super::definition::{OperationParameter, ParameterUse};
 use super::fml::TransformOperation;
 use super::handler::OperationLevel;
-use super::hl7v2_patient::{Hl7v2ToPatient, input_string};
+use super::hl7v2_oru;
+use super::hl7v2_patient::{Hl7v2ToPatient, input_string, local_authority};
 use super::params::single_parameter;
 use super::{
     OperationContext, OperationDefinition, OperationError, OperationHandler, OperationKind,
@@ -259,11 +260,30 @@ impl OperationHandler for Hl7v2Convert {
         {
             return Hl7v2ToPatient.handle_system(state, context, params).await;
         }
+        if !auto && source.is_none() && inline.is_none() && target == Some("Bundle") {
+            let wire = input_string(params, "message", "valueString")?.ok_or_else(|| {
+                OperationError::InvalidParameters("Provide a message containing HL7 v2 ER7".into())
+            })?;
+            let bundle = hl7v2_oru::project(&parse_er7(wire)?, local_authority(params)?)?;
+            return Ok(json!({
+                "resourceType": "Parameters",
+                "parameter": [
+                    {"name": "return", "resource": bundle},
+                    {"name": "outcome", "resource": {
+                        "resourceType": "OperationOutcome",
+                        "issue": [{
+                            "severity": "information", "code": "informational",
+                            "diagnostics": "Built-in ORU conversion projects selected PID, OBR and OBX fields."
+                        }]
+                    }}
+                ]
+            }));
+        }
         if input_string(params, "namespace", "valueString")?.is_some()
             || input_string(params, "identifierSystem", "valueUri")?.is_some()
         {
             return Err(OperationError::InvalidParameters(
-                "namespace and identifierSystem apply only to the built-in Patient mapping".into(),
+                "namespace and identifierSystem apply only to built-in mappings".into(),
             ));
         }
         let message = input_string(params, "message", "valueString")?.ok_or_else(|| {

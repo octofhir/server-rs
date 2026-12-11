@@ -268,6 +268,22 @@ name as `namespace` (`valueString`) and its URI as `identifierSystem`
 (`valueUri`). Each PID-3 repetition uses its own authority.
 See the [HL7 PID to Patient mapping](https://hl7.org/fhir/uv/v2mappings/ConceptMap-segment-pid-to-patient.html).
 
+#### Built-in ORU to FHIR results mapping
+
+Send `{"name":"target","valueCode":"Bundle"}` with an HL7 v2.5.1 `ORU^R01`
+message, or select the built-in ORU example in the console. The operation
+projects a single patient and one or more OBR groups into a collection Bundle.
+Each OBR becomes a DiagnosticReport with references to the Observations from
+its OBX segments. Subject references use the single PID-3 identifier, with the
+same assigning authority inputs as the ADT mapping.
+
+The built-in mapping supports `F`, `P` and `C` result statuses and one
+`NM`, `ST`, `TX`, `CE` or `CWE` value per OBX. Numeric results retain units
+and use UCUM when declared. A timestamp with hours must include seconds and an
+explicit UTC offset. Use a custom StructureMap for other message layouts,
+including specimen-level results.
+See [HL7 ORU to Bundle mapping](https://hl7.org/fhir/uv/v2mappings/ConceptMap-message-oru-r01-to-bundle.html).
+
 ### $validate
 
 ```bash
