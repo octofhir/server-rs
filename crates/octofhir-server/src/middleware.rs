@@ -35,6 +35,14 @@ pub(crate) struct RequestTimeouts {
     /// Batch/transaction Bundles carry thousands of entries; holding them to
     /// the single-resource write budget fails large imports under load.
     pub bundle: std::time::Duration,
+    pub binary_uploads: bool,
+}
+
+fn is_native_binary_upload(request: &Request<Body>, enabled: bool) -> bool {
+    enabled
+        && request.method() == axum::http::Method::POST
+        && request.uri().path() == "/fhir/Binary"
+        && crate::binary_s3::upload_content_type(request.headers()).is_some()
 }
 
 /// Bound request processing, including extraction and storage futures. Dropping
@@ -58,7 +66,7 @@ pub(crate) async fn request_timeout_middleware(
         );
     let duration = if read {
         timeouts.read
-    } else if bundle {
+    } else if bundle || is_native_binary_upload(&request, timeouts.binary_uploads) {
         timeouts.bundle
     } else {
         timeouts.write
@@ -718,7 +726,7 @@ fn is_row_output_path(path: &str) -> bool {
 /// for FHIR paths (`/fhir/*`). Returns `None` if the request is acceptable or not a FHIR path.
 ///
 /// This is called inline from `auth_middleware` to avoid a separate middleware layer.
-fn check_content_negotiation(req: &Request<Body>) -> Option<Response> {
+fn check_content_negotiation(req: &Request<Body>, binary_uploads: bool) -> Option<Response> {
     let path = req.uri().path();
 
     // Only enforce for FHIR paths
@@ -766,7 +774,7 @@ fn check_content_negotiation(req: &Request<Body>) -> Option<Response> {
     let method = req.method();
     let needs_body_type = method == axum::http::Method::POST || method == axum::http::Method::PUT;
 
-    if needs_body_type {
+    if needs_body_type && !is_native_binary_upload(req, binary_uploads) {
         let is_search_post = path.ends_with("/_search");
 
         let content_type = req
@@ -1005,7 +1013,7 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     // Content negotiation check (merged from separate middleware layer)
-    if let Some(response) = check_content_negotiation(&req) {
+    if let Some(response) = check_content_negotiation(&req, state.config.files.s3.is_some()) {
         return response;
     }
 
@@ -1936,6 +1944,7 @@ mod request_timeout_tests {
                     read: std::time::Duration::from_millis(5),
                     write: std::time::Duration::from_secs(1),
                     bundle: std::time::Duration::from_secs(1),
+                    binary_uploads: false,
                 },
                 request_timeout_middleware,
             ));
@@ -2046,17 +2055,29 @@ mod content_negotiation_tests {
     #[test]
     fn bulk_files_accept_ndjson() {
         let file = "/fhir/_bulk-files/job/Patient.ndjson";
-        assert!(check_content_negotiation(&get(file, "application/fhir+ndjson")).is_none());
-        assert!(check_content_negotiation(&get(file, "application/ndjson")).is_none());
+        assert!(check_content_negotiation(&get(file, "application/fhir+ndjson"), false).is_none());
+        assert!(check_content_negotiation(&get(file, "application/ndjson"), false).is_none());
     }
 
     #[test]
     fn other_fhir_paths_still_require_json() {
         assert!(
-            check_content_negotiation(&get("/fhir/Patient", "application/fhir+ndjson")).is_some()
+            check_content_negotiation(&get("/fhir/Patient", "application/fhir+ndjson"), false)
+                .is_some()
         );
         assert!(
-            check_content_negotiation(&get("/fhir/Patient", "application/fhir+json")).is_none()
+            check_content_negotiation(&get("/fhir/Patient", "application/fhir+json"), false)
+                .is_none()
         );
+    }
+
+    #[test]
+    fn native_binary_upload_requires_configured_storage() {
+        let request = Request::post("/fhir/Binary")
+            .header("Content-Type", "application/pdf")
+            .body(Body::empty())
+            .unwrap();
+        assert!(check_content_negotiation(&request, false).is_some());
+        assert!(check_content_negotiation(&request, true).is_none());
     }
 }

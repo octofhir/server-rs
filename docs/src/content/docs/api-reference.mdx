@@ -129,6 +129,7 @@ Send raw bytes to `POST /fhir/Binary` with their MIME type, such as
 `X-Security-Context: Patient/example`. The server spools the upload in bounded
 chunks, signs the S3 request, and stores the Binary revision and object
 association in one PostgreSQL transaction.
+Native uploads use `server.bundle_timeout_ms` as their request deadline.
 
 Read the resource or its version with `Accept: application/pdf` to stream its
 native bytes. Use `Accept: application/fhir+json` for streamed base64 in

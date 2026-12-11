@@ -2277,6 +2277,7 @@ fn build_router(state: AppState, body_limit: usize, compression: bool) -> Router
         read: state.config.read_timeout(),
         write: state.config.write_timeout(),
         bundle: state.config.bundle_timeout(),
+        binary_uploads: state.config.files.s3.is_some(),
     };
     // Build OAuth routes if auth is enabled (these are merged AFTER middleware, as they're public)
     let oauth_routes = build_oauth_routes(&state);
