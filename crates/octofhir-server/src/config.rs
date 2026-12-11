@@ -79,6 +79,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub fml: FmlConfig,
 
+    /// Server-selected mappings for HL7 v2 conversion.
+    #[serde(default)]
+    pub hl7v2: Hl7v2Config,
+
     /// FHIR Subscriptions (topic-based notifications)
     #[serde(default)]
     pub subscriptions: SubscriptionsConfig,
@@ -98,6 +102,7 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), String> {
         let egress = crate::egress::EgressPolicy::from_server_config(&self.server)?;
         self.dicom.validate(&egress, &self.fhir.version)?;
+        self.hl7v2.validate(self.fml.enabled)?;
         if let Some(s3) = &self.bulk_export.s3 {
             s3.validate()?;
         }
@@ -1849,6 +1854,65 @@ impl Default for SqlOnFhirConfig {
             enabled: false,
             viewdefinition_export: true,
         }
+    }
+}
+
+/// Routes for `$hl7v2-convert` with `auto=true`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Hl7v2Config {
+    #[serde(default)]
+    pub routes: Vec<Hl7v2Route>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hl7v2Route {
+    pub message_type: String,
+    pub trigger_event: String,
+    pub version: String,
+    pub source: String,
+    pub target: String,
+}
+
+impl Hl7v2Route {
+    pub(crate) fn key(&self) -> (&str, &str, &str) {
+        (&self.message_type, &self.trigger_event, &self.version)
+    }
+}
+
+impl Hl7v2Config {
+    fn validate(&self, fml_enabled: bool) -> Result<(), String> {
+        if !fml_enabled && !self.routes.is_empty() {
+            return Err("hl7v2.routes requires fml.enabled".into());
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for (index, route) in self.routes.iter().enumerate() {
+            let key = route.key();
+            if [key.0, key.1, key.2, &route.target]
+                .into_iter()
+                .any(|value| value.is_empty() || value.chars().any(char::is_whitespace))
+            {
+                return Err(format!(
+                    "hl7v2.routes[{index}] requires a message_type, trigger_event, version and target"
+                ));
+            }
+            let canonical = route.source.split_once('|');
+            let url = canonical.map_or(route.source.as_str(), |(url, _)| url);
+            if route.source.chars().any(char::is_whitespace)
+                || url::Url::parse(url).is_err()
+                || canonical.is_some_and(|(_, version)| version.is_empty() || version.contains('|'))
+            {
+                return Err(format!(
+                    "hl7v2.routes[{index}].source must be a canonical URL with an optional version"
+                ));
+            }
+            if !keys.insert(key) {
+                return Err(format!(
+                    "Duplicate hl7v2 route for {}^{} version {}",
+                    key.0, key.1, key.2
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

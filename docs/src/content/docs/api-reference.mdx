@@ -192,6 +192,7 @@ In the console, open **Query → HL7 v2** to try the built-in and inline mapping
 | `message` | `valueString` | Required ER7 message. CR, LF and CRLF segment separators are supported. |
 | `source` | `valueCanonical` | Select a server StructureMap by canonical URL. For a saved resource, append a version such as `\|1.0` to select it explicitly. |
 | `srcMap` | `valueString` | Run an inline FML mapping for this request. Use either `source` or `srcMap`. |
+| `auto` | `valueBoolean` | Select a configured route by message type, event and version. Use this mode without `source` or `srcMap`. |
 | `target` | `valueCode` | Optionally require a particular output resource type. A mismatch returns an error. |
 
 Custom maps use the server's FML engine and take
@@ -218,9 +219,32 @@ group Main(source src : Hl7v2Message, target tgt : Basic) {
 }
 ```
 
+#### Automatic routing
+
+Define one or more exact matches under `[[hl7v2.routes]]` in `octofhir.toml`.
+Each route names a StructureMap and the FHIR resource type it must produce.
+Save the example map above before using the following route:
+
+```toml
+[[hl7v2.routes]]
+message_type = "ADT"
+trigger_event = "A08"
+version = "2.5.1"
+source = "https://example.test/StructureMap/Er7ToBasic"
+target = "Basic"
+```
+
+Send `{"name":"auto","valueBoolean":true}` alongside `message`, or select
+**Automatic from message header** in the console. The server uses MSH-9.1
+for the message type, MSH-9.2 for the trigger event and MSH-12.1 for the
+version. The response includes the selected canonical in `Parameters.mapping`.
+A message with no matching route returns HTTP 422. Duplicate routes fail
+configuration validation.
+See [HL7 v2.5.1 message header fields](https://www.hl7.eu/HL7v2x/v251/std251/ch02.html).
+
 #### Built-in ADT to Patient mapping
 
-Omit `source` and `srcMap` to use the built-in mapping for ADT A04 and A08.
+Omit `source`, `srcMap` and `auto` to use the built-in mapping for ADT A04 and A08.
 The `return` parameter contains a partial Patient with identity
 fields from PID-3, PID-5, PID-7 and PID-8. It is tagged `SUBSETTED` and can be
 passed to `Patient/$match`. This mapping is also available via `POST /fhir/$hl7v2-to-patient`.

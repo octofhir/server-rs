@@ -22,6 +22,7 @@ const MAX_FILES: usize = 50_000;
 #[derive(Default)]
 pub(crate) struct Library {
     maps: HashMap<String, Arc<StructureMap>>,
+    versioned_maps: HashMap<String, Arc<StructureMap>>,
     concept_maps: HashMap<String, Arc<Value>>,
     published: Published,
 }
@@ -75,7 +76,13 @@ impl Library {
 
     fn add_map(&mut self, map: StructureMap) {
         if let Some(url) = map.url.clone() {
-            self.maps.entry(url).or_insert_with(|| Arc::new(map));
+            let map = Arc::new(map);
+            if let Some(version) = map.version.as_deref() {
+                self.versioned_maps
+                    .entry(format!("{url}|{version}"))
+                    .or_insert_with(|| map.clone());
+            }
+            self.maps.entry(url).or_insert(map);
         }
     }
 
@@ -109,8 +116,11 @@ impl Library {
     }
 
     pub(crate) fn map(&self, canonical: &str) -> Option<Arc<StructureMap>> {
-        let url = canonical.split('|').next().unwrap_or(canonical);
-        self.maps.get(url).cloned()
+        if canonical.contains('|') {
+            self.versioned_maps.get(canonical).cloned()
+        } else {
+            self.maps.get(canonical).cloned()
+        }
     }
 
     /// The maps whose URL `matches`.

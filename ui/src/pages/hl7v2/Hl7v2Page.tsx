@@ -20,15 +20,16 @@ uses "http://hl7.org/fhir/StructureDefinition/Basic" alias Basic as target
 
 group Main(source src : Hl7v2Message, target tgt : Basic) {
   src -> tgt.code = create('CodeableConcept') as code then {
-    src -> code.text = 'HL7 v2 message';
-  };
+    src -> code.text = 'HL7 v2 message' "set-code-text";
+  } "assign-code";
   src.element as item where path = 'MSH-10.1.1' then {
-    item.value as value -> tgt.id = value;
+    item.value as value -> tgt.id = value "set-id";
   } "message-id";
 }`;
 
 const MAPPINGS = [
   { value: "patient", label: "Built-in ADT to Patient" },
+  { value: "auto", label: "Automatic from message header" },
   { value: "stored", label: "Server StructureMap" },
   { value: "inline", label: "Inline FML" },
 ];
@@ -73,7 +74,7 @@ export function Hl7v2Page() {
     enabled: mode === "stored",
   });
   const run = useMutation({
-    mutationFn: async (parameter: Record<string, string>[]) => {
+    mutationFn: async (parameter: Record<string, string | boolean>[]) => {
       const response = await fhirClient.customRequest({
         method: "POST",
         url: "/fhir/$hl7v2-convert",
@@ -85,12 +86,14 @@ export function Hl7v2Page() {
       }
       const returned = result.parameter.find((item) => isRecord(item) && item.name === "return");
       const outcome = result.parameter.find((item) => isRecord(item) && item.name === "outcome");
+      const mapping = result.parameter.find((item) => isRecord(item) && item.name === "mapping");
       if (!isRecord(returned?.resource) || typeof returned.resource.resourceType !== "string") {
         throw new Error("The conversion returned no FHIR resource.");
       }
       return {
         resource: returned.resource,
         resourceType: returned.resource.resourceType,
+        mapping: typeof mapping?.valueCanonical === "string" ? mapping.valueCanonical : undefined,
         issues: diagnostics(outcome?.resource),
       };
     },
@@ -102,7 +105,7 @@ export function Hl7v2Page() {
     || (mode === "patient" && Boolean(namespace.trim()) !== Boolean(system.trim()));
 
   function convert() {
-    const parameter: Record<string, string>[] = [{ name: "message", valueString: message }];
+    const parameter: Record<string, string | boolean>[] = [{ name: "message", valueString: message }];
     if (mode === "patient") {
       parameter.push({ name: "target", valueCode: "Patient" });
       if (namespace.trim() && system.trim()) {
@@ -112,9 +115,13 @@ export function Hl7v2Page() {
         );
       }
     } else {
-      parameter.push(mode === "stored"
-        ? { name: "source", valueCanonical: canonical.trim() }
-        : { name: "srcMap", valueString: fml });
+      if (mode === "auto") {
+        parameter.push({ name: "auto", valueBoolean: true });
+      } else if (mode === "stored") {
+        parameter.push({ name: "source", valueCanonical: canonical.trim() });
+      } else {
+        parameter.push({ name: "srcMap", valueString: fml });
+      }
       if (target) parameter.push({ name: "target", valueCode: target });
     }
     run.mutate(parameter);
@@ -147,7 +154,7 @@ export function Hl7v2Page() {
           ) : (
             <Select
               label="Expected output type"
-              placeholder="Use the type declared by the map"
+              placeholder={mode === "auto" ? "Use the configured output type" : "Use the type declared by the map"}
               value={target}
               data={[...new Set(["Basic", "Bundle", "Observation", "Patient", ...types])].sort()}
               onChange={setTarget}
@@ -201,6 +208,9 @@ export function Hl7v2Page() {
           )}
           {run.data ? (
             <>
+              {run.data.mapping && (
+                <p className={classes.notices}>Mapping <code>{run.data.mapping}</code></p>
+              )}
               {!!run.data.issues.length && (
                 <ul className={classes.notices}>
                   {run.data.issues.map((issue, index) => <li key={index}>{issue}</li>)}

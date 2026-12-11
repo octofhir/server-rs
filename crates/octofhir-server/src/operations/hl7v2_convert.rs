@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use octofhir_api::ApiError;
 use octofhir_hl7v2::wire::{Message, ParseOptions, Presence, Value as WireValue};
 use serde_json::{Value, json};
 
@@ -11,10 +12,11 @@ use super::definition::{OperationParameter, ParameterUse};
 use super::fml::TransformOperation;
 use super::handler::OperationLevel;
 use super::hl7v2_patient::{Hl7v2ToPatient, input_string};
+use super::params::single_parameter;
 use super::{
     OperationContext, OperationDefinition, OperationError, OperationHandler, OperationKind,
 };
-use crate::server::AppState;
+use crate::{config::Hl7v2Route, server::AppState};
 
 const CODE: &str = "hl7v2-convert";
 const MODEL: &str = "Hl7v2Message";
@@ -35,10 +37,12 @@ pub(crate) fn definition() -> OperationDefinition {
         ("message", ParameterUse::In, 1, "string"),
         ("source", ParameterUse::In, 0, "canonical"),
         ("srcMap", ParameterUse::In, 0, "string"),
+        ("auto", ParameterUse::In, 0, "boolean"),
         ("target", ParameterUse::In, 0, "code"),
         ("namespace", ParameterUse::In, 0, "string"),
         ("identifierSystem", ParameterUse::In, 0, "uri"),
         ("return", ParameterUse::Out, 1, "Resource"),
+        ("mapping", ParameterUse::Out, 0, "canonical"),
         ("outcome", ParameterUse::Out, 0, "OperationOutcome"),
     ];
     OperationDefinition {
@@ -118,8 +122,8 @@ fn scalar(value: WireValue<'_>, path: String, occurrence: usize, repetition: usi
     element
 }
 
-fn er7_input(wire: &str) -> Result<Value, OperationError> {
-    let message = Message::parse_with_options(
+fn parse_er7(wire: &str) -> Result<Message, OperationError> {
+    Message::parse_with_options(
         wire.as_bytes(),
         ParseOptions {
             compatible_line_endings: true,
@@ -131,7 +135,53 @@ fn er7_input(wire: &str) -> Result<Value, OperationError> {
         OperationError::InvalidParameters(
             "'message' must contain one valid HL7 v2 ER7 message within the parser limits".into(),
         )
-    })?;
+    })
+}
+
+fn route_for<'a>(
+    message: &Message,
+    routes: &'a [Hl7v2Route],
+) -> Result<&'a Hl7v2Route, OperationError> {
+    let invalid_header = || {
+        OperationError::InvalidParameters(
+            "Automatic mapping requires MSH-9.1, MSH-9.2 and MSH-12.1".into(),
+        )
+    };
+    let msh = message
+        .segment_named(b"MSH", 1)
+        .ok_or_else(invalid_header)?;
+    let header_value = |field: usize, component: usize| {
+        let field = msh.field(field);
+        let component = field.child(1).child(component);
+        let leaf = component.child(1);
+        if field.child_count() != 1
+            || component.child_count() != 1
+            || leaf.presence() != Presence::Value
+        {
+            return Err(invalid_header());
+        }
+        leaf.raw()
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .ok_or_else(invalid_header)
+    };
+    let key = (
+        header_value(9, 1)?,
+        header_value(9, 2)?,
+        header_value(12, 1)?,
+    );
+    routes
+        .iter()
+        .find(|route| route.key() == key)
+        .ok_or_else(|| {
+            ApiError::unprocessable_entity(
+                "No automatic HL7 v2 mapping matches this message type, trigger event and version",
+                None,
+            )
+            .into()
+        })
+}
+
+fn er7_input(message: &Message) -> Value {
     let mut elements = Vec::new();
     let mut occurrences = HashMap::new();
     for segment in message.segments() {
@@ -162,7 +212,7 @@ fn er7_input(wire: &str) -> Result<Value, OperationError> {
             }
         }
     }
-    Ok(json!({"element": elements}))
+    json!({"element": elements})
 }
 
 #[async_trait]
@@ -186,21 +236,29 @@ impl OperationHandler for Hl7v2Convert {
                 "Send the ER7 message in a POST Parameters body".into(),
             ));
         }
-        let target = input_string(params, "target", "valueCode")?;
-        let source = input_string(params, "source", "valueCanonical")?;
+        let mut target = input_string(params, "target", "valueCode")?;
+        let mut source = input_string(params, "source", "valueCanonical")?;
         let inline = input_string(params, "srcMap", "valueString")?;
-        let map = match (source, inline) {
-            (Some(canonical), None) => json!({"name": "source", "valueCanonical": canonical}),
-            (None, Some(fml)) => json!({"name": "srcMap", "valueString": fml}),
-            (None, None) if target.is_none_or(|name| name == "Patient") => {
-                return Hl7v2ToPatient.handle_system(state, context, params).await;
-            }
-            _ => {
-                return Err(OperationError::InvalidParameters(
-                    "Choose either source or srcMap to map to the requested target".into(),
-                ));
-            }
-        };
+        let auto = single_parameter(params, "auto")?
+            .map(|parameter| {
+                parameter["valueBoolean"].as_bool().ok_or_else(|| {
+                    OperationError::InvalidParameters("'auto' must be a boolean".into())
+                })
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if auto && (source.is_some() || inline.is_some()) {
+            return Err(OperationError::InvalidParameters(
+                "Automatic mapping cannot be combined with source or srcMap".into(),
+            ));
+        }
+        if !auto
+            && source.is_none()
+            && inline.is_none()
+            && target.is_none_or(|name| name == "Patient")
+        {
+            return Hl7v2ToPatient.handle_system(state, context, params).await;
+        }
         if input_string(params, "namespace", "valueString")?.is_some()
             || input_string(params, "identifierSystem", "valueUri")?.is_some()
         {
@@ -211,7 +269,30 @@ impl OperationHandler for Hl7v2Convert {
         let message = input_string(params, "message", "valueString")?.ok_or_else(|| {
             OperationError::InvalidParameters("Provide a message containing HL7 v2 ER7".into())
         })?;
-        let content = er7_input(message)?;
+        let message = parse_er7(message)?;
+        if auto {
+            let route = route_for(&message, &state.config.hl7v2.routes)?;
+            if let Some(expected) = target
+                && route.target != expected
+            {
+                return Err(OperationError::InvalidParameters(format!(
+                    "Expected {expected}, but the automatic route targets {}",
+                    route.target
+                )));
+            }
+            source = Some(&route.source);
+            target = Some(&route.target);
+        }
+        let map = match (source, inline) {
+            (Some(canonical), None) => json!({"name": "source", "valueCanonical": canonical}),
+            (None, Some(fml)) => json!({"name": "srcMap", "valueString": fml}),
+            _ => {
+                return Err(OperationError::InvalidParameters(
+                    "Choose either source or srcMap to map to the requested target".into(),
+                ));
+            }
+        };
+        let content = er7_input(&message);
         let transform_params = json!({
             "resourceType": "Parameters",
             "parameter": [
@@ -233,6 +314,9 @@ impl OperationHandler for Hl7v2Convert {
             )));
         }
         let mut parameters = vec![json!({"name": "return", "resource": resource})];
+        if auto {
+            parameters.push(json!({"name": "mapping", "valueCanonical": source}));
+        }
         if !warnings.is_empty() {
             let issues: Vec<_> = warnings
                 .into_iter()
@@ -255,12 +339,13 @@ mod tests {
 
     #[test]
     fn projects_wire_positions_repetitions_and_presence() {
-        let input = er7_input(concat!(
+        let message = parse_er7(concat!(
             "MSH|^~\\&|REG|CLINIC|FHIR|LOCAL|202612110900||ADT^A08|demo-1|P|2.5.1\n",
             "ZXX|a~b^c||\"\"\n",
             "ZXX|x\\F\\y\n",
         ))
         .unwrap();
+        let input = er7_input(&message);
         let elements = input["element"].as_array().unwrap();
         let at = |path: &str, occurrence: usize, repetition: usize| {
             elements
@@ -278,5 +363,30 @@ mod tests {
         assert_eq!(at("ZXX-2.1.1", 1, 1)["presence"], "empty");
         assert_eq!(at("ZXX-3.1.1", 1, 1)["presence"], "null");
         assert_eq!(at("ZXX-1.1.1", 2, 1)["value"], "x|y");
+    }
+
+    #[test]
+    fn routes_using_wire_delimiters_event_and_version() {
+        let message = parse_er7(
+            "MSH*%~\\&*REG*CLINIC*FHIR*LOCAL*202612110900**ADT%A08%ADT_A01*demo-1*P*2.5.1\r",
+        )
+        .unwrap();
+        let correct = Hl7v2Route {
+            message_type: "ADT".into(),
+            trigger_event: "A08".into(),
+            version: "2.5.1".into(),
+            source: "https://example.test/StructureMap/Er7ToBasic|1.0".into(),
+            target: "Basic".into(),
+        };
+        let other = Hl7v2Route {
+            version: "2.5".into(),
+            ..correct.clone()
+        };
+        let routes = [other, correct];
+        assert!(route_for(&message, &routes[..1]).is_err());
+        assert_eq!(
+            route_for(&message, &routes).unwrap().source,
+            routes[1].source
+        );
     }
 }
