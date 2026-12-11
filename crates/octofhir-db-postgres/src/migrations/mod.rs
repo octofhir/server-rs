@@ -65,6 +65,26 @@ macro_rules! embedded_migrations {
                 "dicom_ups_poll_only",
                 include_str!("../../migrations/20261113000001_dicom_ups_poll_only.sql"),
             ),
+            (
+                20261211000001i64,
+                "hl7v2_inbox",
+                include_str!("../../migrations/20261211000001_hl7v2_inbox.sql"),
+            ),
+            (
+                20261211000002i64,
+                "hl7v2_work",
+                include_str!("../../migrations/20261211000002_hl7v2_work.sql"),
+            ),
+            (
+                20261211000003i64,
+                "binary_objects",
+                include_str!("../../migrations/20261211000003_binary_objects.sql"),
+            ),
+            (
+                20261211000004i64,
+                "hl7v2_replay",
+                include_str!("../../migrations/20261211000004_hl7v2_replay.sql"),
+            ),
         ]
     };
 }
