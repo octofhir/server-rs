@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OctoFHIR Workspace</title>
+  <style>
+    :root { color-scheme: light; font: 15px system-ui, sans-serif; color: #172c28; background: #e9efeb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: 238px 1fr; }
+    aside { background: #14372f; color: #f2faf4; padding: 30px 18px; }
+    h1 { margin: 0 12px 36px; font-size: 22px; line-height: 1.25; letter-spacing: -.03em; }
+    h1 span { display: block; color: #a6c6b8; font-size: 13px; margin-bottom: 5px; letter-spacing: .04em; }
+    nav { display: grid; gap: 6px; }
+    a { color: inherit; text-decoration: none; }
+    nav a { padding: 11px 12px; border-radius: 7px; }
+    nav a:hover, nav a[aria-current="page"] { background: #2b5549; }
+    a:focus-visible { outline: 2px solid #45a889; outline-offset: 3px; }
+    main { min-width: 0; display: flex; flex-direction: column; }
+    header { min-height: 65px; padding: 14px 26px; display: flex; flex-wrap: wrap; align-items: center;
+      justify-content: space-between; gap: 8px; border-bottom: 1px solid #cfdcd4; }
+    header a { font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
+    code { color: #34584a; font-size: 13px; overflow-wrap: anywhere; }
+    iframe { width: 100%; border: 0; flex: 1; min-height: 780px; }
+    @media (max-width: 640px) {
+      body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+      aside { padding: 16px; }
+      h1 { margin: 0 0 12px; }
+      nav { grid-template-columns: repeat(2, 1fr); }
+      header { padding-inline: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1><span>OctoFHIR</span>Workspace</h1>
+    <nav aria-label="Workspace pages">
+      <a href="#app=monitor" data-app="monitor">Performance</a>
+      <a href="#app=capabilities" data-app="capabilities">FHIR capabilities</a>
+    </nav>
+  </aside>
+  <main>
+    <header>
+      <code id="resource">Binary/workspace-monitor</code>
+      <a id="direct" href="./workspace-monitor">Open page directly ↗</a>
+    </header>
+    <iframe id="page" title="Performance" src="./workspace-monitor"></iframe>
+  </main>
+  <script>
+    const pages = {
+      monitor: { id: 'workspace-monitor', title: 'Performance' },
+      capabilities: { id: 'workspace-capabilities', title: 'FHIR capabilities' }
+    };
+    const frame = document.querySelector('#page');
+    function selectPage() {
+      const requested = new URLSearchParams(location.hash.slice(1)).get('app');
+      const app = Object.hasOwn(pages, requested) ? requested : 'monitor';
+      const page = pages[app];
+      const path = './' + page.id;
+      for (const link of document.querySelectorAll('[data-app]')) {
+        if (link.dataset.app === app) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+      }
+      document.querySelector('#resource').textContent = 'Binary/' + page.id;
+      document.querySelector('#direct').setAttribute('href', path);
+      frame.title = page.title;
+      if (frame.getAttribute('src') !== path) frame.setAttribute('src', path);
+    }
+    addEventListener('hashchange', selectPage);
+    selectPage();
+  </script>
+</body>
+</html>

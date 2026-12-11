@@ -12,6 +12,7 @@ pub mod app_platform;
 pub mod async_jobs;
 pub mod audit;
 mod authorization;
+mod binary;
 pub mod bootstrap;
 // pub mod automations;
 mod bundle_references;

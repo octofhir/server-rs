@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FHIR capabilities · OctoFHIR</title>
+  <style>
+    :root { color-scheme: light; font: 15px system-ui, sans-serif; color: #172c28; background: #e9efeb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { margin: 0 auto; padding: clamp(22px, 5vw, 56px); max-width: 1120px; }
+    h1 { font-size: clamp(34px, 6vw, 62px); letter-spacing: -.06em; line-height: 1; margin: 0 0 14px; }
+    p { color: #426056; line-height: 1.55; margin: 0; }
+    label { display: block; margin: 26px 0 8px; font-weight: 600; }
+    input { padding: 10px; min-height: 40px; width: 100%; max-width: 320px; color: inherit;
+      background: white; border: 1px solid #98ada1; border-radius: 6px; font: inherit; }
+    table { border-spacing: 0; width: 100%; margin-top: 16px; background: #f9fcf9;
+      border: 1px solid #cfddd4; border-radius: 12px; table-layout: fixed; }
+    th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid #dfe9e2; overflow-wrap: anywhere; }
+    tbody tr:last-child td { border-bottom: 0; }
+    th:first-child { width: 35%; }
+    #results { margin-top: 8px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>FHIR capabilities</h1>
+    <p id="version"></p>
+    <label for="search">Filter resource types</label>
+    <input id="search" type="search" placeholder="Observation">
+    <p id="results" aria-live="polite"></p>
+    <table>
+      <thead><tr><th scope="col">Resource type</th><th scope="col">Interactions</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </main>
+  <script>
+    const capability = __CAPABILITY_DATA__;
+    const search = document.querySelector('#search');
+    document.querySelector('#version').textContent =
+      'FHIR ' + capability.version + ' · Captured from the local CapabilityStatement';
+
+    function render() {
+      const query = search.value.trim().toLowerCase();
+      const shown = capability.resources.filter(resource => resource.type.toLowerCase().includes(query));
+      document.querySelector('#results').textContent =
+        shown.length + ' of ' + capability.resources.length + ' resource types';
+      const rows = shown.map(resource => {
+        const row = document.createElement('tr');
+        row.insertCell().textContent = resource.type;
+        row.insertCell().textContent = resource.interactions.join(', ');
+        return row;
+      });
+      document.querySelector('#rows').replaceChildren(...rows);
+    }
+    search.addEventListener('input', render);
+    render();
+  </script>
+</body>
+</html>

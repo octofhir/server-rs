@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Performance · OctoFHIR</title>
+  <style>
+    :root { color-scheme: light; font: 15px system-ui, sans-serif; color: #172c28; background: #e9efeb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { margin: 0 auto; padding: clamp(22px, 5vw, 56px); max-width: 1120px; }
+    h1 { font-size: clamp(36px, 6vw, 62px); letter-spacing: -.06em; line-height: 1; margin: 0 0 14px; }
+    h2 { font-size: 19px; margin: 0; }
+    p { color: #426056; line-height: 1.55; margin: 0; }
+    dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 32px 0 22px; }
+    dl div, section { background: #f9fcf9; border: 1px solid #cfddd4; border-radius: 12px; padding: 20px; }
+    dt { color: #426056; font-size: 13px; }
+    dd { margin: 6px 0 0; font-size: clamp(20px, 3.4vw, 36px); font-weight: 650; letter-spacing: -.04em; }
+    .legend { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+    select { min-height: 38px; color: inherit; background: white; border: 1px solid #98ada1;
+      font: inherit; border-radius: 6px; padding: 5px 8px; max-width: 100%; }
+    .chart { display: flex; align-items: end; gap: clamp(3px, 1.2vw, 12px); height: 190px;
+      border-bottom: 1px solid #98ada1; margin: 25px 0 12px; }
+    .bar { flex: 1; min-width: 0; background: #33795f; border-radius: 4px 4px 0 0; }
+    .bar.fail { background: #a83f37; }
+    #summary { font-size: 13px; }
+    @media (max-width: 500px) {
+      dl { gap: 5px; }
+      dl div, section { padding: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Performance</h1>
+    <p>Sequential HTTP probes from localhost. <time id="captured"></time></p>
+    <dl>
+      <div><dt>Median</dt><dd id="median">—</dd></div>
+      <div><dt>Slowest</dt><dd id="slowest">—</dd></div>
+      <div><dt>Successful</dt><dd id="successes">—</dd></div>
+    </dl>
+    <section>
+      <div class="legend">
+        <h2>Response times</h2>
+        <label>Endpoint <select id="endpoint"></select></label>
+      </div>
+      <div class="chart" id="chart" aria-hidden="true"></div>
+      <p id="summary" aria-live="polite"></p>
+    </section>
+  </main>
+  <script>
+    const snapshot = __PROBE_DATA__;
+    const endpoint = document.querySelector('#endpoint');
+    const captured = document.querySelector('#captured');
+    captured.dateTime = snapshot.captured;
+    captured.textContent = new Date(snapshot.captured).toLocaleString();
+
+    for (const path of Object.keys(snapshot.probes)) endpoint.add(new Option(path, path));
+    const ms = value => value.toFixed(1) + ' ms';
+    function render() {
+      const samples = snapshot.probes[endpoint.value];
+      const sorted = samples.map(sample => sample.ms).sort((a, b) => a - b);
+      const left = sorted[Math.floor((sorted.length - 1) / 2)];
+      const right = sorted[Math.floor(sorted.length / 2)];
+      const slowest = sorted.at(-1);
+      document.querySelector('#median').textContent = ms((left + right) / 2);
+      document.querySelector('#slowest').textContent = ms(slowest);
+      const successes = samples.filter(sample => sample.status >= 200 && sample.status < 300).length;
+      document.querySelector('#successes').textContent = successes + ' / ' + samples.length;
+      const bars = samples.map(sample => {
+        const bar = document.createElement('div');
+        bar.className = sample.status < 300 ? 'bar' : 'bar fail';
+        bar.style.height = Math.max(2, sample.ms / (slowest || 1) * 100) + '%';
+        bar.title = ms(sample.ms) + ' · HTTP ' + sample.status;
+        return bar;
+      });
+      document.querySelector('#chart').replaceChildren(...bars);
+      document.querySelector('#summary').textContent =
+        samples.length + ' requests in capture order · ' + ms(sorted[0]) + ' to ' + ms(slowest);
+    }
+    endpoint.addEventListener('change', render);
+    render();
+  </script>
+</body>
+</html>

@@ -1847,34 +1847,7 @@ pub async fn read_resource(
                     .authorize(&state, &body)
                     .await?;
             }
-            let version_id = &stored.version_id;
-
-            if snapshot_not_modified(&headers, version_id, stored.last_updated) {
-                return Ok(not_modified_response(version_id, stored.last_updated));
-            }
-
-            // Build response with raw JSON body (no serde_json::Value round-trip)
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/fhir+json; charset=utf-8");
-
-            // ETag: W/"version_id"
-            let etag = format!("W/\"{}\"", version_id);
-            builder = builder.header(header::ETAG, etag);
-
-            // Last-Modified: HTTP date format
-            let last_modified = httpdate::fmt_http_date(
-                std::time::UNIX_EPOCH
-                    + std::time::Duration::from_secs(stored.last_updated.unix_timestamp() as u64),
-            );
-            builder = builder.header(header::LAST_MODIFIED, last_modified);
-
-            let body = match apply_result_params_to_resource(&stored.resource_json, &params)? {
-                Some(filtered) => Body::from(filtered),
-                None => Body::from(stored.resource_json.clone()),
-            };
-
-            Ok(builder.body(body).unwrap())
+            snapshot_read_response(&stored, &headers, &params)
         }
         None => Err(ApiError::not_found(format!(
             "{resource_type} with id '{id}' not found"
@@ -1916,40 +1889,50 @@ pub async fn vread_resource(
             if snapshot.method == octofhir_storage::HistoryMethod::Delete {
                 return Err(ApiError::gone("Requested revision records a deletion"));
             }
-            if snapshot_not_modified(&headers, &stored.version_id, stored.last_updated) {
-                return Ok(not_modified_response(
-                    &stored.version_id,
-                    stored.last_updated,
-                ));
-            }
-            // Build response with raw JSON body
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/fhir+json; charset=utf-8");
-
-            // ETag: W/"version_id"
-            let etag = format!("W/\"{}\"", stored.version_id);
-            builder = builder.header(header::ETAG, etag);
-
-            // Last-Modified: HTTP date format
-            let last_modified = httpdate::fmt_http_date(
-                std::time::UNIX_EPOCH
-                    + std::time::Duration::from_secs(stored.last_updated.unix_timestamp() as u64),
-            );
-            builder = builder.header(header::LAST_MODIFIED, last_modified);
-
-            let body = match apply_result_params_to_resource(&stored.resource_json, &params)? {
-                Some(filtered) => Body::from(filtered),
-                None => Body::from(stored.resource_json),
-            };
-
-            Ok(builder.body(body).unwrap())
+            snapshot_read_response(&stored, &headers, &params)
         }
         Ok(None) => Err(ApiError::not_found(format!(
             "{resource_type}/{id}/_history/{version_id} not found"
         ))),
         Err(e) => Err(map_storage_error(e)),
     }
+}
+
+fn snapshot_read_response(
+    stored: &octofhir_storage::RawStoredResource,
+    request_headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Result<Response, ApiError> {
+    let is_binary = stored.resource_type == "Binary";
+    let native = if is_binary {
+        crate::binary::negotiate(&stored.resource_json, request_headers, params)?
+    } else {
+        None
+    };
+    let mut headers = snapshot_response_headers(&stored.version_id, stored.last_updated);
+    if is_binary {
+        headers.append(header::VARY, header::HeaderValue::from_static("Accept"));
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private, no-cache"),
+        );
+    }
+    if snapshot_not_modified(request_headers, &stored.version_id, stored.last_updated) {
+        return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
+    }
+    if let Some(native) = native {
+        return native.into_response(headers);
+    }
+
+    let body = match apply_result_params_to_resource(&stored.resource_json, params)? {
+        Some(filtered) => Body::from(filtered),
+        None => Body::from(stored.resource_json.clone()),
+    };
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/fhir+json; charset=utf-8"),
+    );
+    Ok((headers, body).into_response())
 }
 
 fn finalize_history_links(
@@ -7643,19 +7626,21 @@ fn snapshot_not_modified(
         })
 }
 
-fn not_modified_response(version: &str, updated: time::OffsetDateTime) -> Response {
-    Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header(header::ETAG, format!("W/\"{version}\""))
-        .header(
-            header::LAST_MODIFIED,
-            httpdate::fmt_http_date(
-                std::time::UNIX_EPOCH
-                    + std::time::Duration::from_secs(updated.unix_timestamp().max(0) as u64),
-            ),
-        )
-        .body(Body::empty())
-        .expect("valid snapshot response headers")
+fn snapshot_response_headers(version: &str, updated: time::OffsetDateTime) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ETAG,
+        header::HeaderValue::from_str(&format!("W/\"{version}\"")).expect("valid snapshot version"),
+    );
+    let last_modified = httpdate::fmt_http_date(
+        std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(updated.unix_timestamp().max(0) as u64),
+    );
+    headers.insert(
+        header::LAST_MODIFIED,
+        header::HeaderValue::from_str(&last_modified).expect("valid HTTP date"),
+    );
+    headers
 }
 
 /// True for `Type?query` conditional references — excludes `urn:` placeholders,

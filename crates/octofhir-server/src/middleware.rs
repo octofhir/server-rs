@@ -632,7 +632,12 @@ pub async fn trace_metrics_middleware(req: Request<Body>, next: Next) -> Respons
             .headers_mut()
             .insert(HeaderName::from_static("x-request-id"), header_value);
     }
-    if !plain_json {
+    if !plain_json
+        && response
+            .extensions()
+            .get::<crate::binary::NativeBinaryResponse>()
+            .is_none()
+    {
         mark_fhir_json(&path_str, response.headers_mut());
     }
 
@@ -718,6 +723,14 @@ fn check_content_negotiation(req: &Request<Body>) -> Option<Response> {
 
     // Only enforce for FHIR paths
     if !path.starts_with("/fhir/") {
+        return None;
+    }
+
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && crate::binary::is_read_path(path)
+    {
         return None;
     }
 
