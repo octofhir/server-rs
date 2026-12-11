@@ -43,6 +43,17 @@ pub(crate) async fn start(state: &AppState, runtime: &BackgroundRuntime) -> anyh
     let Some(config) = state.config.hl7v2.mllp.clone() else {
         return Ok(());
     };
+    let durable: bool = sqlx_core::query_scalar::query_scalar(
+        "SELECT current_setting('fsync') = 'on'
+            AND current_setting('full_page_writes') = 'on'
+            AND current_setting('synchronous_commit') IN ('on','local','remote_write','remote_apply')",
+    )
+    .fetch_one(state.db_pool.as_ref())
+    .await?;
+    anyhow::ensure!(
+        durable,
+        "HL7 v2 MLLP requires durable PostgreSQL WAL settings"
+    );
     let scope = hex::encode(Sha256::digest(serde_json::to_vec(&[
         &config.interface,
         &config.sender_application,

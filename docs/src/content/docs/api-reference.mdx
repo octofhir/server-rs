@@ -343,6 +343,8 @@ admission and sends `CA` after PostgreSQL commits receipt. An identical retry
 receives the original ACK. Different bytes under the same sender and control
 ID receive `CE`. For a non-loopback listener, configure `peer_networks` for
 the trusted peer or transport proxy.
+The inlet requires PostgreSQL `fsync`, `full_page_writes` and synchronous local
+WAL commits.
 
 The worker converts accepted messages to searchable FHIR collection Bundles.
 Choose `target = "Patient"` for built-in ADT projection or `"Bundle"` for ORU.

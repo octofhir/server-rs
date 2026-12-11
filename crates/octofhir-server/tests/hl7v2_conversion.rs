@@ -50,6 +50,7 @@ fn hl7v2_conversion_selects_configured_mapping_and_checks_target() {
 
 async fn scenario() {
     let postgres = Postgres::default()
+        .with_fsync_enabled()
         .with_tag("18-alpine")
         .start()
         .await
