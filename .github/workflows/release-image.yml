@@ -63,7 +63,17 @@ jobs:
           set -euo pipefail
           docker run --rm --entrypoint octofhir-server "$IMAGE" --help
           test "$(docker run --rm --entrypoint octofhir-server "$IMAGE" --version)" = "octofhir-server $VERSION"
-          docker push "$IMAGE"
+          # GHCR may lose a layer between upload and manifest submission.
+          # Retry the same smoke-tested image only for transient failures.
+          for attempt in 1 2 3; do
+            if docker push "$IMAGE" 2>&1 | tee "$RUNNER_TEMP/push.log"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eiq 'unknown blob|blob unknown|unexpected EOF|connection reset|i/o timeout|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout' "$RUNNER_TEMP/push.log"; then
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
           docker buildx imagetools inspect --format '{{json .Manifest}}' "$IMAGE" \
             | jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' \
             | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
