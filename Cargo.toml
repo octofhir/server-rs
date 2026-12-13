@@ -162,5 +162,7 @@ debug = 2
 
 # Local security backports until the transitive upstream constraints accept fixed releases.
 [patch.crates-io]
-rusqlite = { path = "vendor/rusqlite" }
 lru = { path = "vendor/lru" }
+# Keep the resolver and its storage traits on one revision until the next release.
+octofhir-canonical-core = { git = "https://github.com/octofhir/canonical-manager-rs.git", rev = "f1ab7bab53e36acd6c724c56309fe9c7211e89ec" }
+octofhir-canonical-manager = { git = "https://github.com/octofhir/canonical-manager-rs.git", rev = "f1ab7bab53e36acd6c724c56309fe9c7211e89ec" }

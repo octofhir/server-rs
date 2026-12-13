@@ -16,7 +16,7 @@ use serde_json::Value;
 use sqlx_core::query::query;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::row::Row;
-use sqlx_postgres::PgPool;
+use sqlx_postgres::{PgPool, PgRow};
 use tracing::{debug, info, instrument, warn};
 
 use octofhir_canonical_core::domain::{PackageInfo, ResourceIndex};
@@ -137,6 +137,19 @@ fn row_to_resource_index(row: &sqlx_postgres::PgRow) -> ResourceIndex {
         }),
         sd_flavor: row.get("sd_flavor"),
     }
+}
+
+fn row_to_resource(row: &PgRow) -> octofhir_canonical_core::error::Result<FhirResource> {
+    Ok(FhirResource {
+        resource_type: row.get("resource_type"),
+        id: row
+            .get::<Option<String>, _>("resource_id")
+            .unwrap_or_default(),
+        url: row.get("url"),
+        version: row.get("version"),
+        content: row.try_get("content").map_err(db_error)?,
+        file_path: PathBuf::new(),
+    })
 }
 
 impl PostgresPackageStore {
@@ -491,6 +504,84 @@ impl PostgresPackageStore {
             sd_impose_profiles, sd_characteristics, sd_flavor
         FROM fcm.resources
     "#;
+
+    /// One statement for a unique winner. Keep case-insensitive lookup as a
+    /// fallback, then apply package priority inside the requested FHIR release.
+    /// Return metadata only on ties so large JSONB values never cross the wire
+    /// for losing candidates.
+    async fn exact_row(
+        &self,
+        canonical_url: &str,
+        release: Option<&str>,
+        with_content: bool,
+    ) -> octofhir_canonical_core::error::Result<Option<(ResourceIndex, PgRow)>> {
+        let rows = query(
+            r#"
+            SELECT candidates.*,
+                   CASE WHEN $3::boolean AND COUNT(*) OVER () = 1 THEN
+                       (SELECT content FROM fcm.resources WHERE id = candidates.id)
+                   END AS content
+            FROM (
+                SELECT r.id, r.resource_type, r.resource_id, r.url, r.name, r.version,
+                       r.package_name, r.package_version, r.fhir_version,
+                       r.sd_kind, r.sd_derivation, r.sd_type, r.sd_base_definition, r.sd_abstract,
+                       r.sd_impose_profiles, r.sd_characteristics, r.sd_flavor
+                FROM fcm.resources r
+                JOIN fcm.packages p ON p.name = r.package_name AND p.version = r.package_version
+                WHERE (r.url = $1 OR r.url_lower = lower($1))
+                  AND ($2::text IS NULL OR r.fhir_version = $2)
+                ORDER BY (r.url = $1) DESC, COALESCE(p.priority, 0) DESC
+                FETCH FIRST 1 ROW WITH TIES
+            ) candidates
+            "#,
+        )
+        .bind(canonical_url)
+        .bind(release)
+        .bind(with_content)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        let tied = rows.len() > 1;
+        let selected = rows
+            .into_iter()
+            .map(|row| (row_to_resource_index(&row), row))
+            .max_by(|(left, a), (right, b)| {
+                left.compare_version(right)
+                    .then_with(|| b.get::<i32, _>("id").cmp(&a.get("id")))
+            });
+        if !tied || !with_content {
+            return Ok(selected);
+        }
+        let Some((index, selected)) = selected else {
+            return Ok(None);
+        };
+
+        // Packages are reinstalled by deleting and reinserting rows. Re-read
+        // both metadata and content by the winning row's primary key. If it
+        // vanished, fail rather than pairing stale metadata with a new body.
+        let row = query(
+            r#"
+            SELECT resource_type, resource_id, url, name, version,
+                   package_name, package_version, fhir_version, content,
+                   sd_kind, sd_derivation, sd_type, sd_base_definition, sd_abstract,
+                   sd_impose_profiles, sd_characteristics, sd_flavor
+            FROM fcm.resources WHERE id = $1 AND url = $2 AND fhir_version = $3
+            "#,
+        )
+        .bind(selected.get::<i32, _>("id"))
+        .bind(&index.canonical_url)
+        .bind(&index.fhir_version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| {
+            FcmError::Storage(StorageError::ResourceNotFound {
+                canonical_url: canonical_url.to_owned(),
+            })
+        })?;
+        Ok(Some((row_to_resource_index(&row), row)))
+    }
 
     /// Creates database tables for all resource-kind StructureDefinitions in FCM.
     ///
@@ -1726,20 +1817,8 @@ impl PackageStore for PostgresPackageStore {
         &self,
         canonical_url: &str,
     ) -> octofhir_canonical_core::error::Result<Option<ResourceIndex>> {
-        debug!("Finding resource by canonical URL: {}", canonical_url);
-
-        let sql = format!(
-            "{} WHERE url = $1 OR url_lower = lower($1) LIMIT 1",
-            Self::RESOURCE_SELECT
-        );
-
-        let row = query(AssertSqlSafe(sql.to_string()))
-            .bind(canonical_url)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_error)?;
-
-        Ok(row.as_ref().map(row_to_resource_index))
+        let row = self.exact_row(canonical_url, None, false).await?;
+        Ok(row.map(|(index, _)| index))
     }
 
     #[instrument(skip(self))]
@@ -1789,24 +1868,21 @@ impl SearchStorage for PostgresPackageStore {
         canonical_url: &str,
         fhir_version: &str,
     ) -> octofhir_canonical_core::error::Result<Option<ResourceIndex>> {
-        debug!(
-            "Finding resource {} with FHIR version {}",
-            canonical_url, fhir_version
-        );
+        let row = self
+            .exact_row(canonical_url, Some(fhir_version), false)
+            .await?;
+        Ok(row.map(|(index, _)| index))
+    }
 
-        let sql = format!(
-            "{} WHERE (url = $1 OR url_lower = lower($1)) AND fhir_version = $2 LIMIT 1",
-            Self::RESOURCE_SELECT
-        );
-
-        let row = query(AssertSqlSafe(sql.to_string()))
-            .bind(canonical_url)
-            .bind(fhir_version)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_error)?;
-
-        Ok(row.as_ref().map(row_to_resource_index))
+    async fn find_resource_with_content(
+        &self,
+        canonical_url: &str,
+        fhir_version: Option<&str>,
+    ) -> octofhir_canonical_core::error::Result<Option<(ResourceIndex, FhirResource)>> {
+        let Some((index, row)) = self.exact_row(canonical_url, fhir_version, true).await? else {
+            return Ok(None);
+        };
+        Ok(Some((index, row_to_resource(&row)?)))
     }
 
     async fn find_by_base_url(
@@ -1996,31 +2072,28 @@ impl SearchStorage for PostgresPackageStore {
             SELECT resource_type, resource_id, url, version, content
             FROM fcm.resources
             WHERE url = $1 AND package_name = $2 AND package_version = $3
+              AND fhir_version = $4 AND resource_type = $5
+              AND version IS NOT DISTINCT FROM $6
+              AND resource_id IS NOT DISTINCT FROM $7
+            ORDER BY id LIMIT 1
             "#,
         )
         .bind(&resource_index.canonical_url)
         .bind(&resource_index.package_name)
         .bind(&resource_index.package_version)
+        .bind(&resource_index.fhir_version)
+        .bind(&resource_index.resource_type)
+        .bind(&resource_index.version)
+        .bind(&resource_index.id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(db_error)?;
-
-        match row {
-            Some(r) => {
-                let resource_id: Option<String> = r.get("resource_id");
-                Ok(FhirResource {
-                    resource_type: r.get("resource_type"),
-                    id: resource_id.unwrap_or_default(),
-                    url: r.get("url"),
-                    version: r.get("version"),
-                    content: r.get("content"),
-                    file_path: PathBuf::new(),
-                })
-            }
-            None => Err(FcmError::Storage(StorageError::ResourceNotFound {
+        .map_err(db_error)?
+        .ok_or_else(|| {
+            FcmError::Storage(StorageError::ResourceNotFound {
                 canonical_url: resource_index.canonical_url.clone(),
-            })),
-        }
+            })
+        })?;
+        row_to_resource(&row)
     }
 
     async fn get_cache_entries(&self) -> Vec<ResourceIndex> {
