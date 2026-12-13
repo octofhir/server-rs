@@ -26,3 +26,21 @@ if printf '%s\n' "$tree" | grep -E '^(octofhir-auth|rquickjs|octofhir-canonical-
   echo "Server adapter leaked into GraphQL consumer" >&2
   exit 1
 fi
+
+# The server owns its SQL transport and catalog. Keep the embedded engine
+# independent of the Banshee facade, database, config and LSP features.
+cargo tree --locked -p octofhir-server --edges normal,build --prefix none --format '{p} [{f}]' |
+  awk '
+    $1 ~ /^banshee($|[_-])/ {
+      if ($1 !~ /^banshee_(syntax|lexer|parser|hir|completion|format)$/ || $0 !~ /\[\]( \(\*\))?$/) {
+        print "Unexpected embedded SQL dependency or feature: " $0 > "/dev/stderr"
+        failed = 1
+      }
+      if (version && version != $2) {
+        print "Mixed Banshee versions: " version " and " $2 > "/dev/stderr"
+        failed = 1
+      }
+      version = $2
+    }
+    END { exit failed }
+  '

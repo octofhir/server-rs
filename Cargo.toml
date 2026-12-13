@@ -41,11 +41,11 @@ octofhir-hl7v2 = { git = "https://github.com/octofhir/hl7v2.git", rev = "57936f0
 # async-lsp for SQL language server (better state management than tower-lsp)
 async-lsp = { version = "0.2", features = ["tokio"] }
 
-banshee_parser = "0.2.8"
-banshee_syntax = "0.2.8"
-banshee_hir = "0.2.8"
-banshee_completion = "0.2.8"
-banshee_format = "0.2.8"
+banshee_parser = { version = "0.2.11", default-features = false }
+banshee_syntax = { version = "0.2.11", default-features = false }
+banshee_hir = { version = "0.2.11", default-features = false }
+banshee_completion = { version = "0.2.11", default-features = false }
+banshee_format = { version = "0.2.11", default-features = false }
 text-size = "1.1"
 
 # Test utilities

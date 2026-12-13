@@ -1059,3 +1059,22 @@ async fn lsp_completion_returns_tables_columns_and_functions() {
         "expected function completion for {function_name}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_completion_follows_patient_jsonb_through_extract_path() {
+    let (pool, model_provider) = get_shared_resources().await;
+    let mut server = PostgresLspServer::new(
+        ClientSocket::new_closed(),
+        pool,
+        model_provider,
+        LspMode::Database,
+    );
+
+    let labels = complete_at_end(
+        &mut server,
+        "patient_extract_path",
+        "SELECT * FROM patient p WHERE jsonb_extract_path_text(p.resource, 'name', '0', 'fa",
+    )
+    .await;
+    assert!(labels.iter().any(|label| label == "family"), "{labels:?}");
+}
