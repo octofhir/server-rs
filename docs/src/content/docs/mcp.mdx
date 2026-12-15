@@ -134,8 +134,14 @@ invalid argument, or an unknown tool, is a JSON-RPC error `-32602`. A response l
 ## Package tools
 
 With `mcp.toolbox = true` four more tools come from
-[fhir-toolbox](https://github.com/octofhir/fhir-toolbox). They answer from the packages in
-`packages.load`, read again in memory at start; until that is done they are not listed.
+[fhir-toolbox](https://github.com/octofhir/fhir-toolbox). At startup the server reads the configured
+`packages.load` versions and their pinned profile dependencies from PostgreSQL.
+The tools appear once indexing finishes. The indexer skips unavailable pins with a
+warning and never contacts a registry. It follows up to 128 additional packages.
+
+Older installations may lack dependency metadata. To include those dependencies,
+list their exact versions in `packages.load` or reinstall the parent package from
+its original archive. Restart the server to refresh the tool index.
 
 | Tool | Arguments | What |
 |---|---|---|

@@ -33,6 +33,8 @@ pub struct LoadedPackage {
 #[derive(Debug, Default, Clone)]
 pub struct CanonicalRegistry {
     packages: Vec<LoadedPackage>,
+    // Configured pins after resolving archive manifests, before adding implicit packages.
+    pub(crate) configured_roots: Vec<(String, String)>,
     offline: bool,
     storage_provider_ids: std::collections::BTreeSet<String>,
     manager: Option<std::sync::Arc<octofhir_canonical_core::CanonicalManager>>,
@@ -42,6 +44,7 @@ impl CanonicalRegistry {
     pub fn new() -> Self {
         Self {
             packages: Vec::new(),
+            configured_roots: Vec::new(),
             offline: false,
             storage_provider_ids: Default::default(),
             manager: None,
@@ -258,6 +261,8 @@ async fn build_registry_with_manager(cfg: &AppConfig) -> Result<CanonicalRegistr
     }
 
     tracing::info!(fhir.version = %display_fhir(desired), configured = %cfg.fhir.version, "FHIR version resolved");
+
+    let configured_roots = package_pins(&install_specs);
 
     // If no packages configured, add the default FHIR core package for the chosen version
     if install_specs.is_empty() {
@@ -917,6 +922,7 @@ async fn build_registry_with_manager(cfg: &AppConfig) -> Result<CanonicalRegistr
         }
         Err(e) => tracing::warn!("failed to list packages: {}", e),
     }
+    reg.configured_roots = configured_roots;
     reg.packages = pkgs_vec;
     reg.manager = Some(manager);
     reg.offline = cfg.packages.offline;
@@ -1149,6 +1155,26 @@ fn determine_schema_type(sd: &StructureDefinition) -> String {
             }
         }
     }
+}
+
+fn package_pins(packages: &[LoadedPackage]) -> Vec<(String, String)> {
+    packages
+        .iter()
+        .filter_map(|pkg| Some((pkg.id.clone(), pkg.version.clone()?)))
+        .collect()
+}
+
+#[test]
+fn configured_pins_preserve_versions_and_skip_unversioned_requests() {
+    let specs =
+        ["test.ig#1.0.0", "other.ig", "test.ig#2.0.0"].map(|spec| parse_simple_spec(spec).unwrap());
+    assert_eq!(
+        package_pins(&specs),
+        vec![
+            ("test.ig".into(), "1.0.0".into()),
+            ("test.ig".into(), "2.0.0".into())
+        ]
+    );
 }
 
 fn normalize_spec(spec: &PackageSpec) -> Result<LoadedPackage, String> {

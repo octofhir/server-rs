@@ -74,6 +74,39 @@ async fn validate_payment_codes(client: &reqwest::Client, base: &str) {
     }
 }
 
+async fn check_offline_toolbox(client: &reqwest::Client, base: &str) {
+    let endpoint = format!("{}/mcp", base.strip_suffix("/fhir").unwrap());
+    // The toolbox indexes installed definitions in the background.
+    for _ in 0..100 {
+        let body: Value = client
+            .post(&endpoint)
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"find_profiles","arguments":{"type":"Patient"}}}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if body["error"]["message"] == "Unknown tool find_profiles" {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        }
+        let profiles = &body["result"]["structuredContent"]["profiles"];
+        assert!(
+            profiles.as_array().is_some_and(|items| items
+                .iter()
+                .any(|p| p["url"] == PATIENT_PROFILE && p["package"] == "ru.core@1")),
+            "missing installed Patient profile: {body}"
+        );
+        return;
+    }
+    panic!("offline toolbox did not become ready");
+}
+
 async fn scenario() {
     let mount = tempfile::tempdir().unwrap();
     tar::Archive::new(flate2::read::GzDecoder::new(PACKAGE))
@@ -205,6 +238,8 @@ async fn scenario() {
         "postgres://postgres:postgres@127.0.0.1:{port}/offline_packages"
     ));
     config.packages.offline = true;
+    config.mcp.enabled = true;
+    config.mcp.toolbox = true;
     config.packages.load = vec![
         octofhir_server::config::PackageSpec::Table {
             id: Some("hl7.fhir.r4b.core".into()),
@@ -229,6 +264,7 @@ async fn scenario() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let outcome = validate(&client, &base, valid.clone()).await;
     assert!(!errors(&outcome), "valid offline RuCore Patient: {outcome}");
+    check_offline_toolbox(&client, &base).await;
     let mut invalid = valid;
     invalid["identifier"][0]
         .as_object_mut()

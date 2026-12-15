@@ -307,18 +307,43 @@ fn listed(package: &Package) -> impl Iterator<Item = (String, String)> + '_ {
         .map(|(name, version)| (name.to_owned(), version.to_owned()))
 }
 
-/// The StructureDefinitions of an installed package, from the package store.
+/// Keep installed manifests out of the registry fallback used for downloaded packages.
 async fn installed(pool: &PgPool, name: &str, version: &str) -> Result<Option<Package>, ApiError> {
-    let Some(row) = query("SELECT fhir_version FROM fcm.packages WHERE name = $1 AND version = $2")
+    Ok(installed_with_pins(pool, name, version)
+        .await?
+        .map(|mut package| {
+            package.dependencies.clear();
+            package
+        }))
+}
+
+/// Read definitions and exact manifest pins without contacting the registry.
+pub(crate) async fn installed_with_pins(
+    pool: &PgPool,
+    name: &str,
+    version: &str,
+) -> Result<Option<Package>, ApiError> {
+    // A concurrent reinstall must not pair old pins with new definitions.
+    let mut tx = pool.begin().await.map_err(database)?;
+    let Some(row) = query("SELECT fhir_version, manifest_dependencies FROM fcm.packages WHERE name = $1 AND version = $2 FOR SHARE")
         .bind(name)
         .bind(version)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(database)?
     else {
         return Ok(None);
     };
     let fhir_version: Option<String> = row.get("fhir_version");
+    let dependencies = match row.get::<Option<Value>, _>("manifest_dependencies") {
+        Some(pins) => serde_json::from_value(pins).map_err(|err| {
+            ApiError::Internal(format!("Invalid dependencies for {name}@{version}: {err}"))
+        })?,
+        None => {
+            tracing::debug!(%name, %version, "No recorded manifest dependencies for installed package");
+            Default::default()
+        }
+    };
     let rows = query(
         "SELECT resource_id, content FROM fcm.resources \
          WHERE package_name = $1 AND package_version = $2 \
@@ -327,14 +352,15 @@ async fn installed(pool: &PgPool, name: &str, version: &str) -> Result<Option<Pa
     )
     .bind(name)
     .bind(version)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(database)?;
+    tx.commit().await.map_err(database)?;
     Ok(Some(Package {
         name: name.to_owned(),
         version: version.to_owned(),
         fhir_versions: fhir_version.into_iter().collect(),
-        dependencies: Default::default(),
+        dependencies,
         definitions: rows.iter().map(definition).collect(),
     }))
 }

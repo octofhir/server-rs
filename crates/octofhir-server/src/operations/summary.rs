@@ -508,7 +508,8 @@ impl SummaryOperation {
         let device = Uuid::new_v4();
         let composition = Uuid::new_v4();
         let mut entries = vec![
-            json!({"fullUrl": format!("urn:uuid:{composition}"), "resource": {
+            // Relative subject and section references resolve from this REST base.
+            json!({"fullUrl": format!("{fhir_base}/Composition/{composition}"), "resource": {
                 "resourceType": "Composition",
                 "id": composition.to_string(),
                 "meta": {"profile": [profile.composition]},

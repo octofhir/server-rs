@@ -222,6 +222,20 @@ impl ValidationService {
         self.validator.invalidate_caches();
     }
 
+    fn core_validator(
+        model: &Arc<OctoFhirModelProvider>,
+        engine: Arc<FhirPathEngine>,
+    ) -> FhirValidator {
+        let validator = FhirValidator::new_with_fhirpath(model.clone(), engine);
+        match octofhir_fhirschema::FhirVersion::parse(model.fhir_version_str()) {
+            // Keep localized displays and publication policies independent of code validity.
+            Some(release) => validator
+                .with_core_release(release)
+                .with_core_codings(release, false),
+            None => validator,
+        }
+    }
+
     /// Create a new validation service with a shared validator.
     ///
     /// Uses `FhirValidator` with `SchemaCompiler` for high-performance
@@ -231,7 +245,7 @@ impl ValidationService {
         model_provider: Arc<OctoFhirModelProvider>,
         fhirpath_engine: Arc<FhirPathEngine>,
     ) -> Self {
-        let validator = FhirValidator::new_with_fhirpath(model_provider.clone(), fhirpath_engine);
+        let validator = Self::core_validator(&model_provider, fhirpath_engine);
 
         Self {
             validator: Arc::new(validator),
@@ -273,8 +287,7 @@ impl ValidationService {
         check_target_profile: bool,
         max_reference_depth: usize,
     ) -> Self {
-        let mut validator =
-            FhirValidator::new_with_fhirpath(model_provider.clone(), fhirpath_engine);
+        let mut validator = Self::core_validator(&model_provider, fhirpath_engine);
 
         if let Some(resolver) = reference_resolver {
             validator = validator

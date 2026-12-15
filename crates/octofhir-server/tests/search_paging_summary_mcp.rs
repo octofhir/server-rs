@@ -250,6 +250,28 @@ async fn summary(client: &Client, base: &str) {
     assert!(document["timestamp"].is_string());
     let entries = document["entry"].as_array().unwrap();
     let composition = &entries[0]["resource"];
+    let rest_base = entries[0]["fullUrl"]
+        .as_str()
+        .unwrap()
+        .strip_suffix(&format!(
+            "/Composition/{}",
+            composition["id"].as_str().unwrap()
+        ))
+        .expect("relative document references require a REST base");
+    assert_eq!(entries[1]["fullUrl"], format!("{rest_base}/Patient/s1"));
+    for reference in composition["section"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|section| section["entry"].as_array())
+        .flatten()
+    {
+        let expected = format!("{rest_base}/{}", reference["reference"].as_str().unwrap());
+        assert!(
+            entries.iter().any(|entry| entry["fullUrl"] == expected),
+            "{expected}"
+        );
+    }
     assert_eq!(composition["resourceType"], "Composition");
     assert_eq!(composition["type"]["coding"][0]["code"], "60591-5");
     assert_eq!(composition["subject"]["reference"], "Patient/s1");
@@ -1164,10 +1186,12 @@ async fn embedded_chains(client: &Client, base: &str) {
         json!({"resourceType": "Bundle", "id": "document", "type": "document",
             "identifier": {"system": "urn:example", "value": "document"},
             "timestamp": "2026-01-01T00:00:00Z",
-            "entry": [{"fullUrl": "urn:uuid:7a4b9f3e-2a31-4f1c-9e68-0a3c2c1d0001", "resource": {
+            "entry": [{"fullUrl": "https://example.org/fhir/Composition/inside", "resource": {
                 "resourceType": "Composition", "id": "inside", "status": "final",
                 "type": {"text": "Discharge"}, "subject": {"reference": "Patient/bundled"},
-                "date": "2026-01-01", "author": [{"display": "A"}], "title": "Discharge"}}]}),
+                "date": "2026-01-01", "author": [{"display": "A"}], "title": "Discharge"}},
+                {"fullUrl":"https://example.org/fhir/Patient/bundled",
+                 "resource":{"resourceType":"Patient","id":"bundled","active":true}}]}),
     )
     .await;
     for (query, total) in [

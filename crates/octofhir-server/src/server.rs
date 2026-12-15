@@ -2045,7 +2045,7 @@ async fn build_app_with_runtime(
             .max_connections(cfg.dicom.max_concurrent_imports)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect_lazy_with((*db_pool.connect_options()).clone()),
-        db_pool,
+        db_pool: db_pool.clone(),
         read_db_pool,
         handler_registry,
         compartment_registry,
@@ -2080,8 +2080,9 @@ async fn build_app_with_runtime(
         basic_auth_storage,
         identity_providers,
         egress: egress.clone(),
-        mcp_tools: (cfg.mcp.enabled && cfg.mcp.toolbox)
-            .then(|| crate::mcp::PackageTools::start(cfg, schema_version(release), &background)),
+        mcp_tools: (cfg.mcp.enabled && cfg.mcp.toolbox).then(|| {
+            crate::mcp::PackageTools::start(schema_version(release), db_pool, &background)
+        }),
         notification_queue: Some(notification_queue),
         package_store,
         subscription_state,

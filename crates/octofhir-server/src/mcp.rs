@@ -63,29 +63,56 @@ pub struct PackageTools {
 }
 
 impl PackageTools {
-    /// Load the packages of `config` (core aside) for FHIR `version`.
+    /// Load the configured packages (core aside) for FHIR `version`.
     pub(crate) fn start(
-        config: &crate::config::AppConfig,
         version: octofhir_fhirschema::FhirVersion,
+        pool: Arc<sqlx_postgres::PgPool>,
         background: &crate::lifecycle::BackgroundRuntime,
     ) -> Arc<Self> {
         let tools = Arc::new(Self {
             toolbox: tokio::sync::OnceCell::new(),
         });
-        let packages: Vec<String> = config
-            .packages
-            .load
-            .iter()
-            .filter_map(crate::config::PackageSpec::reference)
-            .filter(|spec| !(spec.starts_with("hl7.fhir.r") && spec.contains(".core")))
-            .collect();
+        // The shared store may contain unrelated guides or other versions.
+        let roots = crate::canonical::with_registry(|registry| registry.configured_roots.clone())
+            .unwrap_or_default();
         let ready = tools.clone();
         background.spawn(async move {
-            let builder = packages
-                .iter()
-                .fold(fhir_toolbox::Toolbox::builder(version), |builder, spec| {
-                    builder.package(spec.clone())
-                });
+            let mut builder = fhir_toolbox::Toolbox::builder(version);
+            // Process configured roots before their transitive dependencies.
+            // Never resolve missing pins against another installed version or the network.
+            let mut seen = std::collections::BTreeSet::new();
+            let mut queue = std::collections::VecDeque::from(roots);
+            let limit = queue.len() + 128;
+            while let Some((name, package_version)) = queue.pop_front() {
+                if fhir_diff::package::is_core(&name)
+                    || !seen.insert((name.clone(), package_version.clone()))
+                {
+                    continue;
+                }
+                if seen.len() > limit {
+                    tracing::warn!(limit, "MCP package dependency limit reached");
+                    break;
+                }
+                match crate::package_diff::installed_with_pins(&pool, &name, &package_version).await
+                {
+                    Ok(Some(package)) => {
+                        queue.extend(
+                            fhir_diff::package::base_dependencies(&package)
+                                .map(|(id, pin)| (id.to_owned(), pin.to_owned())),
+                        );
+                        builder = builder.loaded_package(fhir_diff::Loaded {
+                            package,
+                            dependencies: Vec::new(),
+                        });
+                    }
+                    Ok(None) => {
+                        tracing::warn!(%name, %package_version, "MCP package is not installed")
+                    }
+                    Err(error) => {
+                        tracing::error!(%name, %package_version, ?error, "Cannot load MCP package")
+                    }
+                }
+            }
             match builder.build().await {
                 Ok(toolbox) => {
                     tracing::info!(packages = ?toolbox.packages(), "MCP package tools ready");
