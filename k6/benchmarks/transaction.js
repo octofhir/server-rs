@@ -66,6 +66,8 @@ export const options = {
     },
   },
   thresholds: {
+    checks: ['rate>0.99'],
+    http_req_failed: ['rate<0.01'],
     'transaction_duration_ms{bundle_size:small}': ['p(95)<500'],
     'transaction_duration_ms{bundle_size:medium}': ['p(95)<2000'],
     'transaction_duration_ms{bundle_size:large}': ['p(95)<5000'],
@@ -90,6 +92,7 @@ function createPatientEntry(fullUrl) {
 // Create an observation resource referencing a patient
 function createObservationEntry(patientRef) {
   const o = JSON.parse(JSON.stringify(observation))
+  delete o.encounter // The benchmark does not seed an Encounter.
   o.subject = { reference: patientRef }
   o.effectiveDateTime = new Date().toISOString()
   o.valueQuantity.value = Math.floor(Math.random() * 100) + 50
@@ -183,9 +186,25 @@ function buildBatchBundle(size) {
 }
 
 export function setup() {
+  const params = { headers: headers() }
+  if (__ENV.AUTH_USER && !params.headers.Authorization) {
+    throw new Error('Benchmark authentication failed')
+  }
   return {
     baseUrl: __ENV.BASE_URL,
-    params: { headers: headers() },
+    params,
+  }
+}
+
+// A batch can return HTTP 200 even when individual writes fail.
+function successfulBundle(response, type, expectedSize) {
+  try {
+    const body = response.json()
+    return body.resourceType === 'Bundle' && body.type === type &&
+      Array.isArray(body.entry) && body.entry.length === expectedSize &&
+      body.entry.every(entry => /^2\d\d(?:\s|$)/.test(entry.response?.status))
+  } catch {
+    return false
   }
 }
 
@@ -207,12 +226,7 @@ export default function({ baseUrl, params }) {
 
     const success = check(res, {
       'transaction status 200': (r) => r.status === 200,
-      'transaction returns bundle': (r) => {
-        try {
-          const body = r.json()
-          return body.resourceType === 'Bundle' && body.type === 'transaction-response'
-        } catch { return false }
-      }
+      'transaction entries succeeded': (r) => successfulBundle(r, 'transaction-response', bundle.entry.length),
     })
 
     if (success) {
@@ -241,12 +255,7 @@ export default function({ baseUrl, params }) {
 
     const success = check(res, {
       'batch status 200': (r) => r.status === 200,
-      'batch returns bundle': (r) => {
-        try {
-          const body = r.json()
-          return body.resourceType === 'Bundle' && body.type === 'batch-response'
-        } catch { return false }
-      }
+      'batch entries succeeded': (r) => successfulBundle(r, 'batch-response', bundle.entry.length),
     })
 
     if (success) {

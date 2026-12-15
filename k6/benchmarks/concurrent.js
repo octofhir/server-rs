@@ -60,26 +60,29 @@ export const options = {
 }
 
 // Create patient with unique data
-function createPatient() {
+function createPatient(family) {
   const p = JSON.parse(JSON.stringify(patient))
   p.identifier[0].value = generateUUID()
   p.name[0].given[0] = `Load-${Date.now()}`
-  p.name[0].family = `Test-${__VU}-${__ITER}`
+  p.name[0].family = family
   return p
 }
 
 export function setup() {
-  const baseUrl = __ENV.BASE_URL
   const params = { headers: headers() }
+  if (__ENV.AUTH_USER && !params.headers.Authorization) {
+    throw new Error('Benchmark authentication failed')
+  }
+  const baseUrl = __ENV.BASE_URL
 
   // Create a few patients for read tests
   const seedPatients = []
   for (let i = 0; i < 10; i++) {
-    const p = createPatient()
+    const p = createPatient(`Seed-${i}`)
     const res = http.post(`${baseUrl}/Patient`, JSON.stringify(p), params)
-    if (res.status === 201) {
-      seedPatients.push(res.json().id)
-    }
+    const id = res.status === 201 && res.json('id')
+    if (!id) throw new Error('Missing seed patient ID for concurrent reads')
+    seedPatients.push(id)
   }
 
   console.log(`Setup: Created ${seedPatients.length} seed patients`)
@@ -95,7 +98,7 @@ export default function({ baseUrl, params, seedPatients }) {
   // Mix of read (70%) and write (30%) operations
   const isRead = Math.random() < 0.7
 
-  if (isRead && seedPatients.length > 0) {
+  if (isRead) {
     group('read', () => {
       const patientId = seedPatients[Math.floor(Math.random() * seedPatients.length)]
       const start = Date.now()
@@ -121,7 +124,7 @@ export default function({ baseUrl, params, seedPatients }) {
     })
   } else {
     group('write', () => {
-      const p = createPatient()
+      const p = createPatient(`Test-${__VU}-${__ITER}`)
       const start = Date.now()
 
       const res = http.post(

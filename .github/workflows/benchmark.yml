@@ -85,7 +85,7 @@ jobs:
           echo '<!DOCTYPE html><html><body>Benchmark</body></html>' > ui/dist/index.html
 
       - name: Build release binary
-        run: cargo build --release --bin octofhir-server
+        run: cargo build --locked --release --bin octofhir-server
 
       - name: Start server
         env:
@@ -101,73 +101,63 @@ jobs:
           OCTOFHIR__VALIDATION__CHECK_TARGET_PROFILE: "false"
           RUST_LOG: warn
         run: |
-          ./target/release/octofhir-server &
+          ./target/release/octofhir-server > "$RUNNER_TEMP/server.log" 2>&1 &
+          pid=$!
+          echo "SERVER_PID=$pid" >> "$GITHUB_ENV"
           echo "Waiting for server to start..."
-          for i in {1..30}; do
-            if curl -fsS --max-time 2 http://localhost:8888/healthz > /dev/null; then
+          for i in {1..90}; do
+            kill -0 "$pid" 2>/dev/null || break
+            if curl -fsS --max-time 2 http://localhost:8888/readyz > /dev/null; then
               echo "Server is ready"
               exit 0
             fi
             sleep 2
           done
+          tail -n 80 "$RUNNER_TEMP/server.log"
           echo "::error::Server did not become ready"
           exit 1
 
-      - name: Create benchmark results directory
-        run: mkdir -p benchmark-results
-
-      - name: Run CRUD benchmark
-        if: ${{ github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'crud' || github.event_name != 'workflow_dispatch' }}
+      - name: Run selected benchmarks
         env:
+          SCENARIO: ${{ inputs.scenario || 'all' }}
           BASE_URL: http://localhost:8888/fhir
           AUTH_USER: admin
           AUTH_PASSWORD: admin123
         run: |
-          k6 run k6/benchmarks/crud.js --out json=benchmark-results/crud-raw.json
-          mv benchmark-results/crud.json benchmark-results/crud-summary.json
+          set -euo pipefail
+          case "$SCENARIO" in
+            all|crud|search|transaction|concurrent) ;;
+            *) echo "::error::Unknown benchmark scenario"; exit 1 ;;
+          esac
+          mkdir -p benchmark-results
+          failed=0
+          for name in crud search transaction concurrent; do
+            if [[ "$SCENARIO" != all && "$SCENARIO" != "$name" ]]; then
+              continue
+            fi
+            echo "::group::$name"
+            if ! k6 run "k6/benchmarks/$name.js" --out "json=benchmark-results/$name-raw.json"; then
+              echo "::error::$name failed. Check setup, requests and k6 thresholds."
+              failed=1
+            fi
+            summary="benchmark-results/$name.json"
+            if jq -e '.metrics | type == "object"' "$summary" > /dev/null; then
+              mv "$summary" "benchmark-results/$name-summary.json"
+            else
+              echo "::error::Missing or invalid summary for $name"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
 
-      - name: Run Search benchmark
-        if: ${{ github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'search' || github.event_name != 'workflow_dispatch' }}
-        env:
-          BASE_URL: http://localhost:8888/fhir
-          AUTH_USER: admin
-          AUTH_PASSWORD: admin123
-        run: |
-          k6 run k6/benchmarks/search.js --out json=benchmark-results/search-raw.json
-          mv benchmark-results/search.json benchmark-results/search-summary.json
-
-      - name: Run Transaction benchmark
-        if: ${{ github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'transaction' || github.event_name != 'workflow_dispatch' }}
-        env:
-          BASE_URL: http://localhost:8888/fhir
-          AUTH_USER: admin
-          AUTH_PASSWORD: admin123
-        run: |
-          k6 run k6/benchmarks/transaction.js --out json=benchmark-results/transaction-raw.json
-          mv benchmark-results/transaction.json benchmark-results/transaction-summary.json
-
-      - name: Run Concurrent benchmark
-        if: ${{ github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'concurrent' || github.event_name != 'workflow_dispatch' }}
-        env:
-          BASE_URL: http://localhost:8888/fhir
-          AUTH_USER: admin
-          AUTH_PASSWORD: admin123
-        run: |
-          k6 run k6/benchmarks/concurrent.js --out json=benchmark-results/concurrent-raw.json
-          mv benchmark-results/concurrent.json benchmark-results/concurrent-summary.json
-
-      - name: Collect server metrics
-        run: |
-          # Collect memory usage
-          ps aux | grep octofhir-server | grep -v grep | awk '{print $6}' > benchmark-results/memory-kb.txt
-
-          # Create combined results
-          echo "{" > benchmark-results/combined.json
-          echo "  \"timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"," >> benchmark-results/combined.json
-          echo "  \"commit\": \"${{ github.sha }}\"," >> benchmark-results/combined.json
-          echo "  \"ref\": \"${{ github.ref }}\"," >> benchmark-results/combined.json
-          echo "  \"memory_kb\": $(cat benchmark-results/memory-kb.txt || echo 0)" >> benchmark-results/combined.json
-          echo "}" >> benchmark-results/combined.json
+          # Capture RSS for the exact server process even on threshold failure.
+          rss=$(ps -o rss= -p "$SERVER_PID" | tr -d ' ')
+          echo "$rss" > benchmark-results/memory-kb.txt
+          jq -n --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg commit "$GITHUB_SHA" --arg ref "$GITHUB_REF" --argjson memory_kb "$rss" \
+            '{timestamp: $timestamp, commit: $commit, ref: $ref, memory_kb: $memory_kb}' \
+            > benchmark-results/combined.json
+          exit "$failed"
 
       - name: Upload benchmark results
         if: always()
@@ -176,50 +166,3 @@ jobs:
           name: benchmark-results-${{ github.sha }}
           path: benchmark-results/
           retention-days: 90
-
-      - name: Check for performance regression
-        run: |
-          # Simple threshold check
-          if [ -f benchmark-results/crud-summary.json ]; then
-            READ_P95=$(jq -r '.metrics.read.p95 // 0' benchmark-results/crud-summary.json)
-            if [ $(echo "$READ_P95 > 50" | bc -l) -eq 1 ]; then
-              echo "::warning::Read p95 latency ($READ_P95 ms) exceeds target (50ms)"
-            fi
-          fi
-
-      - name: Comment on PR (if applicable)
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-
-            let comment = '## Benchmark Results\n\n';
-
-            const files = ['crud', 'search', 'transaction', 'concurrent'];
-            for (const file of files) {
-              try {
-                const data = JSON.parse(fs.readFileSync(`benchmark-results/${file}-summary.json`, 'utf8'));
-                comment += `### ${file.charAt(0).toUpperCase() + file.slice(1)}\n`;
-                comment += '```json\n' + JSON.stringify(data.metrics, null, 2) + '\n```\n\n';
-              } catch (e) {
-                // File might not exist
-              }
-            }
-
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: comment
-            });
-
-  alert-regression:
-    needs: benchmark
-    runs-on: ubuntu-latest
-    if: failure()
-    steps:
-      - name: Send alert
-        run: |
-          echo "Performance regression detected!"
-          # Add Slack/email notification here if needed

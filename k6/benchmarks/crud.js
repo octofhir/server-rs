@@ -67,6 +67,7 @@ function createPatientResource() {
 
 function createObservationResource(patientRef) {
   const o = JSON.parse(JSON.stringify(observation))
+  delete o.encounter // The benchmark does not seed an Encounter.
   o.subject = { reference: patientRef }
   o.effectiveDateTime = new Date().toISOString()
   o.valueQuantity.value = Math.floor(Math.random() * 100) + 50
@@ -109,9 +110,13 @@ function modifyResource(resource) {
 }
 
 export function setup() {
+  const params = { headers: headers() }
+  if (__ENV.AUTH_USER && !params.headers.Authorization) {
+    throw new Error('Benchmark authentication failed')
+  }
   return {
     baseUrl: __ENV.BASE_URL,
-    params: { headers: headers() },
+    params,
   }
 }
 
@@ -255,7 +260,7 @@ export default function({ baseUrl, params }) {
 
         searchLatency.add(Date.now() - start)
 
-        check(res, {
+        const success = check(res, {
           'Patient search 200': (r) => r.status === 200,
           'Patient search returns bundle': (r) => {
             try {
@@ -263,6 +268,7 @@ export default function({ baseUrl, params }) {
             } catch { return false }
           }
         })
+        operationSuccess.add(success)
       })
     }
   })

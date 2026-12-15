@@ -59,6 +59,9 @@ export const options = {
     },
   },
   thresholds: {
+    checks: ['rate>0.99'],
+    'checks{phase:seed}': ['rate==1'],
+    http_req_failed: ['rate<0.01'],
     'simple_search_latency_ms': ['p(95)<100', 'p(99)<200'],
     'chained_search_latency_ms': ['p(95)<300', 'p(99)<500'],
     'include_search_latency_ms': ['p(95)<400', 'p(99)<800'],
@@ -66,13 +69,18 @@ export const options = {
 }
 
 // Seed data for searches
+const seedCode = observation.code.coding[0]
 const seedPatientFamily = `SearchTest-${Date.now()}`
 const seedOrgName = `SearchOrg-${Date.now()}`
 
 export function setup() {
+  const params = { headers: headers() }
+  if (__ENV.AUTH_USER && !params.headers.Authorization) {
+    throw new Error('Benchmark authentication failed')
+  }
   return {
     baseUrl: __ENV.BASE_URL,
-    params: { headers: headers() },
+    params,
     seedPatientFamily,
     seedOrgName,
   }
@@ -85,7 +93,7 @@ export function seedData({ baseUrl, params, seedPatientFamily, seedOrgName }) {
   org.name = seedOrgName
   const orgRes = http.post(`${baseUrl}/Organization`, JSON.stringify(org), params)
   let orgId = null
-  if (orgRes.status === 201) {
+  if (check(orgRes, { 'Organization seeded': r => r.status === 201 && !!r.json('id') })) {
     orgId = orgRes.json().id
   }
 
@@ -94,7 +102,7 @@ export function seedData({ baseUrl, params, seedPatientFamily, seedOrgName }) {
   prac.name[0].family = `SearchDoc-${Date.now()}`
   const pracRes = http.post(`${baseUrl}/Practitioner`, JSON.stringify(prac), params)
   let pracId = null
-  if (pracRes.status === 201) {
+  if (check(pracRes, { 'Practitioner seeded': r => r.status === 201 && !!r.json('id') })) {
     pracId = pracRes.json().id
   }
 
@@ -112,7 +120,7 @@ export function seedData({ baseUrl, params, seedPatientFamily, seedOrgName }) {
 
   const patRes = http.post(`${baseUrl}/Patient`, JSON.stringify(p), params)
   let patId = null
-  if (patRes.status === 201) {
+  if (check(patRes, { 'Patient seeded': r => r.status === 201 && !!r.json('id') })) {
     patId = patRes.json().id
   }
 
@@ -120,10 +128,12 @@ export function seedData({ baseUrl, params, seedPatientFamily, seedOrgName }) {
   if (patId) {
     for (let i = 0; i < 5; i++) {
       const obs = JSON.parse(JSON.stringify(observation))
+      delete obs.encounter // The benchmark does not seed an Encounter.
       obs.subject = { reference: `Patient/${patId}` }
       obs.effectiveDateTime = new Date(Date.now() - i * 86400000).toISOString()
       obs.valueQuantity.value = 60 + Math.floor(Math.random() * 40)
-      http.post(`${baseUrl}/Observation`, JSON.stringify(obs), params)
+      const result = http.post(`${baseUrl}/Observation`, JSON.stringify(obs), params)
+      check(result, { 'Observation seeded': r => r.status === 201 })
     }
   }
 
@@ -148,7 +158,7 @@ export function searchTest({ baseUrl, params, seedPatientFamily, seedOrgName }) 
         'string search returns results': (r) => {
           try {
             const bundle = r.json()
-            return bundle.resourceType === 'Bundle' && bundle.total > 0
+            return bundle.resourceType === 'Bundle' && bundle.entry?.some(e => e.resource?.resourceType === 'Patient')
           } catch { return false }
         }
       })
@@ -161,7 +171,7 @@ export function searchTest({ baseUrl, params, seedPatientFamily, seedOrgName }) 
     group('token', () => {
       const start = Date.now()
       const res = http.get(
-        `${baseUrl}/Observation?code=29463-7&_count=20`,
+        `${baseUrl}/Observation?code=${seedCode.code}&_count=20`,
         { ...params, tags: { search_type: 'token' } }
       )
       simpleSearchLatency.add(Date.now() - start)
@@ -173,7 +183,7 @@ export function searchTest({ baseUrl, params, seedPatientFamily, seedOrgName }) 
     group('token-system', () => {
       const start = Date.now()
       const res = http.get(
-        `${baseUrl}/Observation?code=http://loinc.org|29463-7&_count=20`,
+        `${baseUrl}/Observation?code=${encodeURIComponent(seedCode.system)}%7C${seedCode.code}&_count=20`,
         { ...params, tags: { search_type: 'token-system' } }
       )
       simpleSearchLatency.add(Date.now() - start)
@@ -240,7 +250,7 @@ export function searchTest({ baseUrl, params, seedPatientFamily, seedOrgName }) 
     group('include-patient', () => {
       const start = Date.now()
       const res = http.get(
-        `${baseUrl}/Observation?code=29463-7&_include=Observation:subject&_count=10`,
+        `${baseUrl}/Observation?code=${seedCode.code}&_include=Observation:subject&_count=10`,
         { ...params, tags: { search_type: 'include' } }
       )
       includeSearchLatency.add(Date.now() - start)
@@ -322,7 +332,7 @@ export function searchTest({ baseUrl, params, seedPatientFamily, seedOrgName }) 
     group('sort-date', () => {
       const start = Date.now()
       const res = http.get(
-        `${baseUrl}/Observation?code=29463-7&_sort=-date&_count=20`,
+        `${baseUrl}/Observation?code=${seedCode.code}&_sort=-date&_count=20`,
         { ...params, tags: { search_type: 'sort' } }
       )
       simpleSearchLatency.add(Date.now() - start)
