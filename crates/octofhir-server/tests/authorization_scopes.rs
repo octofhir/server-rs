@@ -15,6 +15,12 @@ use serde_json::{Value, json};
 use testcontainers::{ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
 
+// A coded expansion entry needs its own system. Use the same token pair
+// for the fixture Observations and the terminology server.
+fn observation_coding(code: &str) -> Value {
+    json!({"system":"urn:test:observation", "code":code})
+}
+
 async fn expand_test_valueset(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> (axum::http::StatusCode, axum::Json<Value>) {
@@ -34,7 +40,7 @@ async fn expand_test_valueset(
             );
         }
     };
-    let contains: Vec<_> = codes.iter().map(|code| json!({"code":code})).collect();
+    let contains: Vec<_> = codes.iter().map(|code| observation_coding(code)).collect();
     (
         axum::http::StatusCode::OK,
         axum::Json(
@@ -504,7 +510,7 @@ async fn smart_grant_scenario() {
         (format!("Patient/{other_id}"), "lab", false),
     ] {
         let response = client.post(format!("{fhir}/Observation")).bearer_auth(&full)
-            .json(&json!({"resourceType":"Observation", "status":"final", "code":{"coding":[{"code":code}]}, "subject":{"reference":reference}}))
+            .json(&json!({"resourceType":"Observation", "status":"final", "code":{"coding":[observation_coding(code)]}, "subject":{"reference":reference}}))
             .send().await.unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();
@@ -878,7 +884,7 @@ async fn smart_grant_scenario() {
 
     for code in ["__fhir262_no_match__", "lab,vital"] {
         let response = client.post(format!("{fhir}/Observation")).bearer_auth(&full)
-            .json(&json!({"resourceType":"Observation", "status":"final", "code":{"coding":[{"code":code}]}, "subject":{"reference":format!("Patient/{id}")}}))
+            .json(&json!({"resourceType":"Observation", "status":"final", "code":{"coding":[observation_coding(code)]}, "subject":{"reference":format!("Patient/{id}")}}))
             .send().await.unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();
