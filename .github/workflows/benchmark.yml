@@ -135,33 +135,43 @@ jobs:
             *) echo "::error::Unknown benchmark scenario"; exit 1 ;;
           esac
           mkdir -p benchmark-results
+          # Only upload this run's output. The repository also contains historical results.
+          results="$RUNNER_TEMP/benchmark-output"
+          mkdir -p "$results"
           failed=0
           for name in crud search transaction concurrent; do
             if [[ "$SCENARIO" != all && "$SCENARIO" != "$name" ]]; then
               continue
             fi
             echo "::group::$name"
-            if ! k6 run "k6/benchmarks/$name.js" --out "json=benchmark-results/$name-raw.json"; then
+            started=$(wc -l < "$RUNNER_TEMP/server.log")
+            if ! k6 run "k6/benchmarks/$name.js" --out "json=$results/$name-raw.json"; then
               echo "::error::$name failed. Check setup, requests and k6 thresholds."
               failed=1
             fi
             summary="benchmark-results/$name.json"
             if jq -e '.metrics | type == "object"' "$summary" > /dev/null; then
-              mv "$summary" "benchmark-results/$name-summary.json"
+              mv "$summary" "$results/$name-summary.json"
             else
               echo "::error::Missing or invalid summary for $name"
               failed=1
             fi
+            # Keep log contents private. A timeout here can surface as an HTTP auth error.
+            tail -n "+$((started + 1))" "$RUNNER_TEMP/server.log" |
+              awk 'tolower($0) ~ /pool timed out|pooltimedout|timed out while waiting for an open connection/ {pool++}
+                   /deadlock detected|40P01/ {deadlock++}
+                   END {printf "{\"pool_timeout_lines\":%d,\"deadlock_lines\":%d}\n", pool, deadlock}' \
+              | tee "$results/$name-diagnostics.json"
             echo "::endgroup::"
           done
 
           # Capture RSS for the exact server process even on threshold failure.
           rss=$(ps -o rss= -p "$SERVER_PID" | tr -d ' ')
-          echo "$rss" > benchmark-results/memory-kb.txt
+          echo "$rss" > "$results/memory-kb.txt"
           jq -n --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg commit "$GITHUB_SHA" --arg ref "$GITHUB_REF" --argjson memory_kb "$rss" \
             '{timestamp: $timestamp, commit: $commit, ref: $ref, memory_kb: $memory_kb}' \
-            > benchmark-results/combined.json
+            > "$results/combined.json"
           exit "$failed"
 
       - name: Upload benchmark results
@@ -169,5 +179,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-results-${{ github.sha }}
-          path: benchmark-results/
+          path: ${{ runner.temp }}/benchmark-output/
           retention-days: 90
