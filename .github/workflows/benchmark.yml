@@ -89,11 +89,16 @@ jobs:
 
       - name: Start server
         env:
-          OCTOFHIR__STORAGE__POSTGRES__HOST: localhost
+          OCTOFHIR__SERVER__HOST: 127.0.0.1
+          OCTOFHIR__SERVER__PORT: "8888"
+          OCTOFHIR__SERVER__BASE_URL: http://127.0.0.1:8888
+          OCTOFHIR__TERMINOLOGY__ENABLED: "false"
+          OCTOFHIR__STORAGE__POSTGRES__HOST: 127.0.0.1
           OCTOFHIR__STORAGE__POSTGRES__PORT: "5432"
           OCTOFHIR__STORAGE__POSTGRES__USER: postgres
           OCTOFHIR__STORAGE__POSTGRES__PASSWORD: postgres
           OCTOFHIR__STORAGE__POSTGRES__DATABASE: octofhir
+          OCTOFHIR__BOOTSTRAP__ADMIN_USER__USERNAME: admin
           OCTOFHIR__BOOTSTRAP__ADMIN_USER__PASSWORD: admin123
           # targetProfile conformance adds a fetch + full re-validation per typed
           # reference. Pin it OFF so benchmark write-throughput stays comparable
@@ -107,7 +112,7 @@ jobs:
           echo "Waiting for server to start..."
           for i in {1..90}; do
             kill -0 "$pid" 2>/dev/null || break
-            if curl -fsS --max-time 2 http://localhost:8888/readyz > /dev/null; then
+            if curl -fsS --max-time 2 http://127.0.0.1:8888/readyz > /dev/null; then
               echo "Server is ready"
               exit 0
             fi
@@ -120,7 +125,7 @@ jobs:
       - name: Run selected benchmarks
         env:
           SCENARIO: ${{ inputs.scenario || 'all' }}
-          BASE_URL: http://localhost:8888/fhir
+          BASE_URL: http://127.0.0.1:8888/fhir
           AUTH_USER: admin
           AUTH_PASSWORD: admin123
         run: |
