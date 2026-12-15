@@ -51,10 +51,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -69,12 +66,18 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Install k6
+        env:
+          K6_VERSION: v2.4.0
+          K6_SHA256: 5a5ecf23529ccf93135bc7e5b0c1cd5126ecf5f2672e22eed1556a0ab74abb87
         run: |
-          sudo gpg -k
-          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
-          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
-          sudo apt-get update
-          sudo apt-get install k6
+          set -euo pipefail
+          dist="k6-$K6_VERSION-linux-amd64"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/grafana/k6/releases/download/$K6_VERSION/$dist.tar.gz" -o "$dist.tar.gz"
+          echo "$K6_SHA256  $dist.tar.gz" | sha256sum --check -
+          tar -xzf "$dist.tar.gz" "$dist/k6"
+          "./$dist/k6" version
+          echo "$RUNNER_TEMP/$dist" >> "$GITHUB_PATH"
 
       - name: Create UI dist placeholder
         run: |
@@ -101,12 +104,14 @@ jobs:
           ./target/release/octofhir-server &
           echo "Waiting for server to start..."
           for i in {1..30}; do
-            if curl -s http://localhost:8888/healthz > /dev/null; then
+            if curl -fsS --max-time 2 http://localhost:8888/healthz > /dev/null; then
               echo "Server is ready"
-              break
+              exit 0
             fi
             sleep 2
           done
+          echo "::error::Server did not become ready"
+          exit 1
 
       - name: Create benchmark results directory
         run: mkdir -p benchmark-results
@@ -118,8 +123,8 @@ jobs:
           AUTH_USER: admin
           AUTH_PASSWORD: admin123
         run: |
-          k6 run k6/benchmarks/crud.js --out json=benchmark-results/crud-raw.json || true
-          mv benchmark-results/crud.json benchmark-results/crud-summary.json 2>/dev/null || true
+          k6 run k6/benchmarks/crud.js --out json=benchmark-results/crud-raw.json
+          mv benchmark-results/crud.json benchmark-results/crud-summary.json
 
       - name: Run Search benchmark
         if: ${{ github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'search' || github.event_name != 'workflow_dispatch' }}
@@ -128,8 +133,8 @@ jobs:
           AUTH_USER: admin
           AUTH_PASSWORD: admin123
         run: |
-          k6 run k6/benchmarks/search.js --out json=benchmark-results/search-raw.json || true
-          mv benchmark-results/search.json benchmark-results/search-summary.json 2>/dev/null || true
+          k6 run k6/benchmarks/search.js --out json=benchmark-results/search-raw.json
+          mv benchmark-results/search.json benchmark-results/search-summary.json
 
       - name: Run Transaction benchmark
         if: ${{ github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'transaction' || github.event_name != 'workflow_dispatch' }}
@@ -138,8 +143,8 @@ jobs:
           AUTH_USER: admin
           AUTH_PASSWORD: admin123
         run: |
-          k6 run k6/benchmarks/transaction.js --out json=benchmark-results/transaction-raw.json || true
-          mv benchmark-results/transaction.json benchmark-results/transaction-summary.json 2>/dev/null || true
+          k6 run k6/benchmarks/transaction.js --out json=benchmark-results/transaction-raw.json
+          mv benchmark-results/transaction.json benchmark-results/transaction-summary.json
 
       - name: Run Concurrent benchmark
         if: ${{ github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'concurrent' || github.event_name != 'workflow_dispatch' }}
@@ -148,8 +153,8 @@ jobs:
           AUTH_USER: admin
           AUTH_PASSWORD: admin123
         run: |
-          k6 run k6/benchmarks/concurrent.js --out json=benchmark-results/concurrent-raw.json || true
-          mv benchmark-results/concurrent.json benchmark-results/concurrent-summary.json 2>/dev/null || true
+          k6 run k6/benchmarks/concurrent.js --out json=benchmark-results/concurrent-raw.json
+          mv benchmark-results/concurrent.json benchmark-results/concurrent-summary.json
 
       - name: Collect server metrics
         run: |
@@ -165,6 +170,7 @@ jobs:
           echo "}" >> benchmark-results/combined.json
 
       - name: Upload benchmark results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-results-${{ github.sha }}
