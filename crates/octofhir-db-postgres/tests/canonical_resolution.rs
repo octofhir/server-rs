@@ -95,6 +95,78 @@ async fn install(
     store.add_package(&pkg).await.unwrap();
 }
 
+#[tokio::test]
+async fn reinstall_replaces_manifest_pins_without_merging_versions() {
+    let (_container, store, _manager) = fixture().await;
+    for dependencies in [
+        json!({"base.ig":"1.9.0"}),
+        json!({"base.ig":"1.10.0"}),
+        json!({}),
+    ] {
+        let package = ExtractedPackage {
+            name: "child.ig".into(),
+            version: "1.0.0".into(),
+            manifest: serde_json::from_value(json!({
+                "name":"child.ig","version":"1.0.0","fhirVersions":["4.0.1"],
+                "dependencies":dependencies
+            }))
+            .unwrap(),
+            resources: vec![],
+            extraction_path: Default::default(),
+            raw_bytes: Default::default(),
+        };
+        store.add_package(&package).await.unwrap();
+        let stored: Value = query_scalar(
+            "SELECT manifest_dependencies FROM fcm.packages WHERE name = 'child.ig' AND version = '1.0.0'",
+        ).fetch_one(store.pool()).await.unwrap();
+        assert_eq!(stored, dependencies);
+    }
+}
+
+#[tokio::test]
+async fn failed_reinstall_keeps_previous_definitions_and_pins() {
+    let (_container, store, manager) = fixture().await;
+    let old = resource(URL, "1.0.0", "original");
+    install(&store, "child.ig", "1.0.0", "4.0.1", vec![old.clone()]).await;
+    query(
+        "ALTER TABLE fcm.resources ADD CONSTRAINT reject_fixture CHECK (resource_id <> 'rejected')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let package = ExtractedPackage {
+        name: "child.ig".into(),
+        version: "1.0.0".into(),
+        manifest: serde_json::from_value(json!({
+            "name":"child.ig","version":"1.0.0","fhirVersions":["4.0.1"],
+            "dependencies":{"other.ig":"1.0.0"}
+        }))
+        .unwrap(),
+        resources: vec![FhirResource {
+            resource_type: "ValueSet".into(),
+            id: "rejected".into(),
+            url: Some(URL.into()),
+            version: None,
+            content: json!({"resourceType":"ValueSet","id":"rejected","url":URL}),
+            file_path: Default::default(),
+        }],
+        extraction_path: Default::default(),
+        raw_bytes: Default::default(),
+    };
+    assert!(store.add_package(&package).await.is_err());
+    let pins: Value =
+        query_scalar("SELECT manifest_dependencies FROM fcm.packages WHERE name = 'child.ig'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(pins, json!({}));
+    let found = manager
+        .resolve_with_fhir_version(URL, "4.0.1")
+        .await
+        .unwrap();
+    assert_eq!(found.resource.content, old);
+}
+
 async fn resource_reads(pool: &PgPool) -> i64 {
     query_scalar("SELECT COALESCE(SUM(calls),0)::bigint FROM pg_stat_statements WHERE query ILIKE '%FROM fcm.resources%' AND query NOT LIKE '%pg_stat_statements%'")
         .fetch_one(pool).await.unwrap()

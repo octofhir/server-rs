@@ -1615,15 +1615,18 @@ impl PackageStore for PostgresPackageStore {
             .and_then(|v| v.first().cloned())
             .unwrap_or_else(|| "4.0.1".to_string());
 
+        // Publish pins, resources and schema invalidation together on reinstall.
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
         // Insert package record
         query(
             r#"
-            INSERT INTO fcm.packages (name, version, fhir_version, manifest_hash, resource_count, priority)
-            VALUES ($1, $2, $3, $4, $5, 0)
+            INSERT INTO fcm.packages (name, version, fhir_version, manifest_hash, resource_count, priority, manifest_dependencies)
+            VALUES ($1, $2, $3, $4, $5, 0, $6)
             ON CONFLICT (name, version) DO UPDATE SET
                 fhir_version = EXCLUDED.fhir_version,
                 manifest_hash = EXCLUDED.manifest_hash,
                 resource_count = EXCLUDED.resource_count,
+                manifest_dependencies = EXCLUDED.manifest_dependencies,
                 installed_at = NOW()
             "#,
         )
@@ -1632,7 +1635,8 @@ impl PackageStore for PostgresPackageStore {
         .bind(&fhir_version)
         .bind(&manifest_hash)
         .bind(package.resources.len() as i32)
-        .execute(&self.pool)
+        .bind(serde_json::json!(package.manifest.dependencies))
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
 
@@ -1640,7 +1644,7 @@ impl PackageStore for PostgresPackageStore {
         query("DELETE FROM fcm.resources WHERE package_name = $1 AND package_version = $2")
             .bind(&package.name)
             .bind(&package.version)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
 
@@ -1649,7 +1653,7 @@ impl PackageStore for PostgresPackageStore {
             query("DELETE FROM fcm.fhirschemas WHERE package_name = $1 AND package_version = $2")
                 .bind(&package.name)
                 .bind(&package.version)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_error)?
                 .rows_affected();
@@ -1663,8 +1667,7 @@ impl PackageStore for PostgresPackageStore {
 
         // Batch-insert resources via a single UNNEST INSERT. r4.core ships
         // ~4581 resources; sending them one-at-a-time was ~13s of cold-boot
-        // — almost all of that is per-statement RTT, not Postgres CPU. The
-        // ON CONFLICT clause makes the batch idempotent against re-runs.
+        // — almost all of that is per-statement RTT, not Postgres CPU.
         let n = package.resources.len();
         let mut resource_types: Vec<String> = Vec::with_capacity(n);
         let mut resource_ids: Vec<Option<String>> = Vec::with_capacity(n);
@@ -1771,11 +1774,12 @@ impl PackageStore for PostgresPackageStore {
             .bind(&fhir_version)
             .bind(&content_hashes)
             .bind(&contents)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
         }
 
+        tx.commit().await.map_err(db_error)?;
         info!(
             "PostgreSQL storage: successfully added package {}@{} with {} resources to database",
             package.name,

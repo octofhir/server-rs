@@ -85,6 +85,11 @@ macro_rules! embedded_migrations {
                 "hl7v2_replay",
                 include_str!("../../migrations/20261211000004_hl7v2_replay.sql"),
             ),
+            (
+                20261215000001i64,
+                "package_dependencies",
+                include_str!("../../migrations/20261215000001_package_dependencies.sql"),
+            ),
         ]
     };
 }
