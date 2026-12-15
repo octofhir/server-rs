@@ -106,26 +106,35 @@ audit:
 # CLI Tool
 # =============================================================================
 
-# Build CLI tool
+# Build the unified client from an adjacent Toolbox checkout
 cli-build:
-    cargo build -p octofhir-cli
+    cargo build --locked --manifest-path "${OCTOFHIR_TOOLBOX_DIR:-../fhir-toolbox}/cli/Cargo.toml"
 
-# Run CLI tool with arguments
+# Run the installed client. Override OCTOFHIR_CLI to test a local build.
+[positional-arguments]
 cli *ARGS:
-    cargo run -p octofhir-cli -- {{ARGS}}
+    "${OCTOFHIR_CLI:-octofhir}" "$@"
 
-# Install CLI locally
+# Install the standalone CLI via Homebrew
 cli-install:
-    cargo install --path crates/octofhir-cli
+    brew install octofhir/tap/octofhir
 
-# Test CLI against local OctoFHIR server (server must be running)
+# Smoke test a local server using a temporary client profile
 cli-test-local:
-    @echo "Testing CLI against local OctoFHIR server..."
-    cargo run -p octofhir-cli -- --server http://localhost:8888 status
-    cargo run -p octofhir-cli -- --server http://localhost:8888 login --username admin --password admin123
-    cargo run -p octofhir-cli -- --server http://localhost:8888 whoami
-    cargo run -p octofhir-cli -- --server http://localhost:8888 metadata --format table
-    cargo run -p octofhir-cli -- --server http://localhost:8888 search Patient --format table
+    #!/usr/bin/env bash
+    set -euo pipefail
+    client="${OCTOFHIR_CLI:-octofhir}"
+    temporary_home="$(mktemp -d)"
+    export HOME="$temporary_home"
+    trap 'find "$temporary_home" -depth -delete' EXIT
+    function local_client() {
+        "$client" --profile local-test --server "http://127.0.0.1:${OCTOFHIR_TEST_PORT:-8888}" "$@"
+    }
+    local_client status
+    printf '%s\n' "${OCTOFHIR_TEST_PASSWORD:-admin123}" | local_client login --username admin --password-stdin --auth-flow oauth --client-id octofhir-ui --scope 'user/Patient.rs'
+    local_client whoami
+    local_client metadata --format table
+    local_client search Patient --format table
 
 # =============================================================================
 # k6 Load Testing

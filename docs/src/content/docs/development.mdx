@@ -18,7 +18,25 @@ head: []
 - `crates/octofhir-notifications`: notification service and providers
 - `crates/octofhir-cql-service`: CQL evaluation
 - `crates/octofhir-notebook`: `.fhirnb` notebook model and converters
-- `crates/octofhir-cli`: CLI tool for interacting with FHIR servers
+
+## Standalone client
+
+The [OctoFHIR CLI](https://github.com/octofhir/fhir-toolbox/tree/main/cli) ships
+separately from `octofhir-server`. The server build has no dependency on the
+client. Existing client profiles remain under `~/.octofhir`. If you installed
+the old client from source, check which executable is first on your PATH.
+
+```bash
+brew install octofhir/tap/octofhir
+just cli doctor
+just cli --server http://localhost:8888 status
+```
+
+For client development, set `OCTOFHIR_TOOLBOX_DIR` to the Toolbox repository
+(default `../fhir-toolbox`) and run `just cli-build`. Set `OCTOFHIR_CLI` to
+the resulting executable to test it with `just cli-test-local`. The smoke test
+uses an isolated profile and the local bootstrap account. Override
+`OCTOFHIR_TEST_PASSWORD` if you changed the development password.
 
 ## Prerequisites
 

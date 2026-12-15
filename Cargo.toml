@@ -15,7 +15,6 @@ members = [
     "crates/octofhir-search",
     "crates/octofhir-server",
     "crates/octofhir-storage",
-    "crates/octofhir-cli",
 ]
 
 [workspace.package]
@@ -54,9 +53,6 @@ filetime = "0.2"
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.13.3", features = ["json", "query"] }
-dirs = "7"
-colored = "3"
-tabled = "0.22"
 
 # Core dependencies
 tokio = { version = "1", default-features = false }
