@@ -144,6 +144,34 @@ Tests FHIR Bulk Data Access ($export) operations:
 just bench-bulk
 ```
 
+### S3 streaming comparison (local, 2026-12-24)
+
+Two native macOS release builds, before (`f12d2ff0`) and after streaming, used the
+same PostgreSQL 18 database and RustFS 1.0.6 on tmpfs in Colima (8 CPUs, 18 GiB).
+The baseline staged files on the host filesystem. The source was the
+[HealthSamurai benchmark](https://github.com/HealthSamurai/fhir-server-performance-benchmark/tree/53ff50e)
+with the two seed bundles and 150 Synthea bundles. Each system export produced
+180,961 resources and 361,648,978 bytes. The 24 default output files matched
+the ordered PostgreSQL JSON text plus LF byte for byte in both versions.
+
+One warm-up per build, then three exports timed from GET to manifest with 100 ms
+polling. Sizes were checked after completion. Rates are decimal MB/s; peak RSS
+covers the entire native server process, including startup.
+
+| Build / settings | Run 1 | Run 2 | Run 3 | Median | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Staged S3 | 45.39 | 48.22 | 50.64 | 48.22 | 790 |
+| Streaming S3, defaults | 106.72 | 106.52 | 108.93 | 106.72 | 826 |
+| Streaming, batch_size = 5000 | 113.50 | 112.47 | 103.56 | 112.47 | 876 |
+| Streaming, max_resources_per_file = 25000 | 94.00 | 100.99 | 103.08 | 100.99 | 814 |
+
+The default streaming path was 2.21 times as fast by median. A separate run
+of the original k6/export.js with EXPORT_STORAGE=server measured 89.38 MB/s
+with its default 2 s polling interval (4.046 s), and 104.70 MB/s at 100 ms.
+The short local sample does not establish a 100 MB/s floor on the full benchmark.
+For acceptance, keep the default polling interval and run the complete dataset
+on the target host. See [the runbook](vibe/s3-export-plan.md).
+
 ## Competitor Comparison
 
 ### HAPI FHIR

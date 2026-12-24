@@ -4,12 +4,15 @@
 //! when resource limits are reached.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 use thiserror::Error;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
+
+use super::s3::{ExportBucket, ObjectUpload};
 
 /// Errors that can occur during NDJSON writing
 #[derive(Debug, Error)]
@@ -22,6 +25,9 @@ pub enum NdjsonWriterError {
 
     #[error("Invalid export path: {0}")]
     InvalidPath(String),
+
+    #[error("S3 export: {0}")]
+    Upload(String),
 }
 
 /// NDJSON file writer with automatic file management
@@ -36,6 +42,8 @@ pub struct NdjsonWriter {
 
     /// Maximum resources per file before splitting
     max_resources_per_file: usize,
+
+    bucket: Option<Arc<ExportBucket>>,
 
     /// Current file writers by resource type
     writers: std::collections::HashMap<String, TypeWriter>,
@@ -73,7 +81,8 @@ struct TypeWriter {
     reported: usize,
 
     /// Current buffered file writer
-    writer: Option<BufWriter<File>>,
+    writer: Option<Output>,
+    destination: Option<(Arc<ExportBucket>, Uuid)>,
 
     /// List of generated file paths
     files: Vec<(PathBuf, usize)>,
@@ -85,12 +94,37 @@ struct TypeWriter {
     job_dir: PathBuf,
 }
 
+enum Output {
+    File(BufWriter<File>),
+    S3(Box<ObjectUpload>),
+}
+
+impl Output {
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), NdjsonWriterError> {
+        match self {
+            Self::File(file) => Ok(file.write_all(bytes).await?),
+            Self::S3(upload) => upload
+                .write_all(bytes)
+                .await
+                .map_err(NdjsonWriterError::Upload),
+        }
+    }
+
+    async fn finish(self) -> Result<(), NdjsonWriterError> {
+        match self {
+            Self::File(mut file) => Ok(file.flush().await?),
+            Self::S3(upload) => upload.finish().await.map_err(NdjsonWriterError::Upload),
+        }
+    }
+}
+
 impl TypeWriter {
     fn new(
         resource_type: &str,
         job_dir: PathBuf,
         max_per_file: usize,
         file_prefix: String,
+        destination: Option<(Arc<ExportBucket>, Uuid)>,
     ) -> Self {
         Self {
             resource_type: resource_type.to_string(),
@@ -101,6 +135,7 @@ impl TypeWriter {
             sizes: Vec::new(),
             reported: 0,
             writer: None,
+            destination,
             files: Vec::new(),
             max_per_file,
             job_dir,
@@ -108,11 +143,11 @@ impl TypeWriter {
     }
 
     /// Get or create a writer for the current file
-    async fn get_writer(&mut self) -> Result<&mut BufWriter<File>, NdjsonWriterError> {
+    async fn get_writer(&mut self) -> Result<&mut Output, NdjsonWriterError> {
         if self.writer.is_none() || self.current_count >= self.max_per_file {
             // Close current writer if exists
-            if let Some(mut w) = self.writer.take() {
-                w.flush().await?;
+            if let Some(w) = self.writer.take() {
+                w.finish().await?;
             }
 
             // Increment file index if we're splitting
@@ -132,10 +167,18 @@ impl TypeWriter {
             };
 
             let file_path = self.job_dir.join(&filename);
-            let file = File::create(&file_path).await?;
+            let output = match &self.destination {
+                Some((bucket, job_id)) => {
+                    let url = bucket
+                        .object_url(*job_id, &filename)
+                        .map_err(NdjsonWriterError::Upload)?;
+                    Output::S3(Box::new(ObjectUpload::new(bucket.clone(), url)))
+                }
+                None => Output::File(BufWriter::new(File::create(&file_path).await?)),
+            };
             self.files.push((file_path, 0));
             self.sizes.push(0);
-            self.writer = Some(BufWriter::new(file));
+            self.writer = Some(output);
         }
 
         Ok(self.writer.as_mut().unwrap())
@@ -182,8 +225,8 @@ impl TypeWriter {
 
     /// Flush and close the writer
     async fn finish(&mut self) -> Result<(), NdjsonWriterError> {
-        if let Some(mut w) = self.writer.take() {
-            w.flush().await?;
+        if let Some(w) = self.writer.take() {
+            w.finish().await?;
         }
         Ok(())
     }
@@ -217,6 +260,15 @@ impl NdjsonWriter {
         job_id: Uuid,
         max_resources_per_file: usize,
     ) -> Result<Self, NdjsonWriterError> {
+        Self::for_destination(base_path, job_id, max_resources_per_file, None).await
+    }
+
+    pub(super) async fn for_destination(
+        base_path: impl AsRef<Path>,
+        job_id: Uuid,
+        max_resources_per_file: usize,
+        bucket: Option<ExportBucket>,
+    ) -> Result<Self, NdjsonWriterError> {
         let base_path = base_path.as_ref().to_path_buf();
         if max_resources_per_file == 0 {
             return Err(NdjsonWriterError::InvalidPath(
@@ -224,9 +276,9 @@ impl NdjsonWriter {
             ));
         }
 
-        // Create job-specific directory
-        let job_dir = base_path.join(job_id.to_string());
-        fs::create_dir_all(&job_dir).await?;
+        if bucket.is_none() {
+            fs::create_dir_all(base_path.join(job_id.to_string())).await?;
+        }
 
         Ok(Self {
             base_path,
@@ -237,16 +289,24 @@ impl NdjsonWriter {
                 .unwrap_or_default(),
             max_resources_per_file,
             writers: std::collections::HashMap::new(),
+            bucket: bucket.map(Arc::new),
         })
     }
 
     fn type_writer(&mut self, key: &str) -> &mut TypeWriter {
-        let job_dir = self.job_dir();
-        let max_per_file = self.max_resources_per_file;
-        let file_prefix = self.file_prefix.clone();
-        self.writers
-            .entry(key.to_string())
-            .or_insert_with(|| TypeWriter::new(key, job_dir, max_per_file, file_prefix))
+        // The common case is repeated writes of the same type. Only build a path
+        // and clone the destination when a type is first encountered.
+        if !self.writers.contains_key(key) {
+            let writer = TypeWriter::new(
+                key,
+                self.job_dir(),
+                self.max_resources_per_file,
+                self.file_prefix.clone(),
+                self.bucket.clone().map(|b| (b, self.job_id)),
+            );
+            self.writers.insert(key.to_owned(), writer);
+        }
+        self.writers.get_mut(key).expect("initialized type writer")
     }
 
     /// Write `lines` as one unit under `key`. A full file is rotated before the

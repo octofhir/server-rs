@@ -1,21 +1,20 @@
-use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::SignableBody;
-use reqwest::{Client, Method, Response, StatusCode, header};
+use reqwest::{Client, Method, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::config::BulkExportS3Config;
 use crate::server::AppState;
 use crate::storage_providers::{StorageProvider, signing, store};
 
-use super::NDJSON_CONTENT_TYPE;
+mod upload;
+pub(super) use upload::ObjectUpload;
 
 pub(crate) fn job_destination(body: Option<&Value>) -> Result<Option<BulkExportS3Config>, String> {
     body.and_then(|body| body.get("config"))
@@ -49,31 +48,32 @@ fn check_bucket(provider: &StorageProvider, bucket: &str) -> Result<(), String> 
     }
 }
 
-pub(crate) struct ExportBucket<'a> {
-    state: &'a AppState,
+pub(crate) struct ExportBucket {
+    egress: Arc<crate::egress::EgressPolicy>,
+    parts: Arc<Semaphore>,
     provider: StorageProvider,
     credentials: Credentials,
     bucket: String,
     client: Client,
 }
 
-impl<'a> ExportBucket<'a> {
+impl ExportBucket {
     pub(crate) async fn open(
-        state: &'a AppState,
+        state: &AppState,
         destination: BulkExportS3Config,
     ) -> Result<Self, String> {
         Self::connect(state, destination, false).await
     }
 
     pub(crate) async fn open_for_upload(
-        state: &'a AppState,
+        state: &AppState,
         destination: BulkExportS3Config,
     ) -> Result<Self, String> {
         Self::connect(state, destination, true).await
     }
 
     async fn connect(
-        state: &'a AppState,
+        state: &AppState,
         destination: BulkExportS3Config,
         upload: bool,
     ) -> Result<Self, String> {
@@ -98,7 +98,8 @@ impl<'a> ExportBucket<'a> {
             .build()
             .map_err(|_| "Cannot create bulk export S3 client")?;
         Ok(Self {
-            state,
+            egress: state.egress.clone(),
+            parts: Arc::new(Semaphore::new(upload::CONCURRENCY)),
             provider,
             credentials,
             bucket: destination.bucket,
@@ -110,7 +111,7 @@ impl<'a> ExportBucket<'a> {
         format!("bulk-export/{job_id}/")
     }
 
-    fn object_url(&self, job_id: Uuid, filename: &str) -> Result<url::Url, String> {
+    pub(super) fn object_url(&self, job_id: Uuid, filename: &str) -> Result<url::Url, String> {
         let key = format!("{}{filename}", Self::job_prefix(job_id));
         self.provider.object_url(&self.bucket, &key, None)
     }
@@ -123,7 +124,7 @@ impl<'a> ExportBucket<'a> {
         let mut request = builder
             .build()
             .map_err(|_| "Cannot build bulk export S3 request")?;
-        self.state.egress.check_url(request.url())?;
+        self.egress.check_url(request.url())?;
         signing::sign(
             &mut request,
             &self.credentials,
@@ -134,47 +135,6 @@ impl<'a> ExportBucket<'a> {
             .execute(request)
             .await
             .map_err(|_| "Bulk export S3 request failed".into())
-    }
-
-    pub(crate) async fn put(
-        &self,
-        job_id: Uuid,
-        filename: &str,
-        path: &Path,
-        size: u64,
-    ) -> Result<(), String> {
-        let mut file = File::open(path)
-            .await
-            .map_err(|_| "Cannot open staged export file")?;
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
-            let read = file
-                .read(&mut buffer)
-                .await
-                .map_err(|_| "Cannot hash staged export file")?;
-            if read == 0 {
-                break;
-            }
-            hash.update(&buffer[..read]);
-        }
-        file.rewind()
-            .await
-            .map_err(|_| "Cannot rewind staged export file")?;
-        let upload = self
-            .client
-            .put(self.object_url(job_id, filename)?)
-            .header(header::CONTENT_LENGTH, size)
-            .header(header::CONTENT_TYPE, NDJSON_CONTENT_TYPE)
-            .timeout(Duration::from_secs(900))
-            .body(file);
-        let response = self
-            .send(
-                upload,
-                SignableBody::Precomputed(hex::encode(hash.finalize())),
-            )
-            .await?;
-        expect_status(&response, "PUT", StatusCode::OK)
     }
 
     pub(crate) async fn get(
@@ -275,3 +235,6 @@ fn expect_status(response: &Response, action: &str, expected: StatusCode) -> Res
         ))
     }
 }
+
+#[cfg(test)]
+mod tests;

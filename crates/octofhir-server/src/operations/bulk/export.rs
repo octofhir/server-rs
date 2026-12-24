@@ -888,7 +888,6 @@ struct ExportRun<'a> {
     batch_size: u32,
     started_at: DateTime<Utc>,
     writer: NdjsonWriter,
-    bucket: Option<ExportBucket<'a>>,
     sink: ManifestSink,
     deleted: Vec<ManifestFile>,
     outcome: Vec<ManifestFile>,
@@ -1003,7 +1002,7 @@ pub async fn execute_bulk_export(
     };
 
     // Create NDJSON writer
-    let writer = NdjsonWriter::new(export_path, job_id, max_resources_per_file)
+    let writer = NdjsonWriter::for_destination(export_path, job_id, max_resources_per_file, bucket)
         .await
         .map_err(|e| format!("Failed to create NDJSON writer: {}", e))?;
 
@@ -1042,7 +1041,6 @@ pub async fn execute_bulk_export(
         batch_size: batch_size as u32,
         started_at,
         writer,
-        bucket,
         sink,
         deleted: Vec::new(),
         outcome: Vec::new(),
@@ -1086,12 +1084,6 @@ impl ExportRun<'_> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("Invalid export file name")?;
-            if let Some(bucket) = &self.bucket {
-                bucket.put(self.job_id, name, &path, bytes).await?;
-                tokio::fs::remove_file(&path)
-                    .await
-                    .map_err(|_| "Cannot remove staged export file")?;
-            }
             let mut file = ManifestFile {
                 resource_type: None,
                 url: self.file_url(name),

@@ -524,6 +524,9 @@ async fn stu3_export(client: &Client, fhir: &str) {
         .await
         .unwrap();
     assert!(response.status().is_success());
+    // The database timestamps the deletion, but the server sets the export cutoff.
+    // Allow the same clock skew at both ends of the interval when Docker runs in a VM.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let manifest = export(
         client,
         &system,

@@ -66,15 +66,18 @@ Prefer: respond-async
 
 For POST, send the same two names as `valueString` entries in FHIR `Parameters`.
 Changes to the provider's allowed buckets apply to new exports without a restart.
-Create a private bucket and grant the provider `PutObject`, `GetObject`, `DeleteObject`
+Create a private bucket and grant the provider `PutObject`, `AbortMultipartUpload`, `GetObject`, `DeleteObject`
 and `ListBucket` for the `bulk-export/` prefix. For RustFS use a path-style provider
 with the RustFS endpoint. For an internal HTTP endpoint, set `allowHttp` on that provider
 and allow its hostname in `server.outbound_allowlist`.
 
 Finished files are uploaded before they appear in the manifest. The manifest still
 uses OctoFHIR URLs. OctoFHIR authorizes downloads and streams the objects from the
-bucket. Keep the configured local directory writable for temporary NDJSON files and
-partial manifest pages. Configure a bucket expiration policy for `bulk-export/` to
+bucket. Files up to 8 MiB use one PUT. Larger files stream to S3 in 8 MiB parts,
+with at most two part requests in flight per job. NDJSON is not staged on disk.
+Partial manifest pages still require a writable local directory.
+Configure a lifecycle rule to abort incomplete multipart uploads after crashes.
+Configure a bucket expiration policy for `bulk-export/` to
 match the export retention period and remove objects left by interrupted jobs. A
 DELETE on the status URL also attempts to remove the job’s objects.
 
