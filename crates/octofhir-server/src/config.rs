@@ -113,6 +113,9 @@ impl AppConfig {
                 return Err("files.s3.max_bytes must be between 1 and 5000000000".into());
             }
         }
+        if !(1..=16).contains(&self.bulk_export.max_parallel_types) {
+            return Err("bulk_export.max_parallel_types must be between 1 and 16".into());
+        }
         if let Some(s3) = &self.bulk_export.s3 {
             s3.validate()?;
         }
@@ -1247,8 +1250,12 @@ pub struct BulkExportConfig {
     #[serde(default = "default_bulk_export_max_resources_per_file")]
     pub max_resources_per_file: usize,
 
+    /// Independent resource types per system S3 export. Set to 1 to serialize.
+    #[serde(default = "default_bulk_export_parallel_types")]
+    pub max_parallel_types: usize,
+
     /// Batch size for streaming resources from database
-    /// Default: 1000
+    /// Default: 5000
     #[serde(default = "default_bulk_export_batch_size")]
     pub batch_size: usize,
 
@@ -1317,8 +1324,12 @@ fn default_bulk_export_min_poll_interval_ms() -> u64 {
     1000
 }
 
+fn default_bulk_export_parallel_types() -> usize {
+    4
+}
+
 fn default_bulk_export_batch_size() -> usize {
-    1000
+    5000
 }
 
 impl Default for BulkExportConfig {
@@ -1330,6 +1341,7 @@ impl Default for BulkExportConfig {
             max_concurrent_jobs: default_bulk_export_max_concurrent(),
             retention_hours: default_bulk_export_retention_hours(),
             max_resources_per_file: default_bulk_export_max_resources_per_file(),
+            max_parallel_types: default_bulk_export_parallel_types(),
             batch_size: default_bulk_export_batch_size(),
             spec_version: BulkSpecVersion::default(),
             max_files_per_manifest: default_bulk_export_max_files_per_manifest(),

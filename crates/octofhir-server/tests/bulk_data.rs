@@ -33,6 +33,7 @@ async fn start_server(
     postgres_url: &str,
     export_path: &str,
     spec: BulkSpecVersion,
+    s3_endpoint: Option<&str>,
 ) -> (String, ServerHandle) {
     let mut config = AppConfig::default();
     config.storage.postgres = Some(PostgresStorageConfig {
@@ -49,6 +50,21 @@ async fn start_server(
     config.bulk_export.max_files_per_manifest = 1;
     config.bulk_export.min_poll_interval_ms = 0;
     config.bulk_export.spec_version = spec;
+    if let Some(endpoint) = s3_endpoint {
+        config.bulk_export.batch_size = 1;
+        config.bulk_export.max_parallel_types = 2;
+        config.server.outbound_allowlist.push("127.0.0.1".into());
+        // Sign the loopback requests with non-secret values supplied by Cargo.
+        config.storage_providers = vec![
+            serde_json::from_value(json!({
+                "id": "test-export", "endpoint": endpoint, "allowHttp": true,
+                "exportBuckets": ["exports"],
+                "credentials": {"type": "environment", "accessKeyIdEnv": "CARGO_PKG_NAME",
+                    "secretAccessKeyEnv": "CARGO_PKG_VERSION"}
+            }))
+            .unwrap(),
+        ];
+    }
     config.bulk_submit.submitters = vec![BulkSubmitter {
         system: SUBMITTER.0.into(),
         value: SUBMITTER.1.into(),
@@ -1087,6 +1103,7 @@ async fn stu3_server_exports_and_accepts_submissions() {
         &url,
         exports.path().to_str().unwrap(),
         BulkSpecVersion::Stu3,
+        None,
     )
     .await;
     let client = Client::new();
@@ -1105,9 +1122,94 @@ async fn stu4_server_follows_the_ballot() {
         &url,
         exports.path().to_str().unwrap(),
         BulkSpecVersion::Stu4,
+        None,
     )
     .await;
     let client = Client::new();
     seed(&client, &fhir).await;
     stu4_export(&client, &fhir).await;
+}
+
+#[tokio::test]
+async fn parallel_s3_export_overlaps_types_and_preserves_manifest_order() {
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let uploads = gate.clone();
+    let sink = axum::Router::new().fallback(axum::routing::put(move |body: String| {
+        let sent = sent.clone();
+        let uploads = uploads.clone();
+        async move {
+            let ids: Vec<_> = body
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<Value>(line).unwrap()["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            sent.send(ids).unwrap();
+            let _permit = uploads.acquire().await.unwrap();
+            StatusCode::OK
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let _sink = ServerHandle(tokio::spawn(async move {
+        axum::serve(listener, sink).await.unwrap();
+    }));
+    let (_postgres, url) = postgres_url().await;
+    let exports = tempfile::tempdir().unwrap();
+    let (fhir, _server) = start_server(
+        &url,
+        exports.path().to_str().unwrap(),
+        BulkSpecVersion::Stu3,
+        Some(&endpoint),
+    )
+    .await;
+    let client = Client::new();
+    seed(&client, &fhir).await;
+    let response = kick_off(
+        &client,
+        &format!("{fhir}/$export"),
+        parameters(json!([
+            {"name":"_type","valueString":"Patient,Observation"},
+            {"name":"_storageProvider","valueString":"test-export"},
+            {"name":"_storageBucket","valueString":"exports"}
+        ])),
+        ASYNC,
+    )
+    .await;
+    let status = location(&response);
+    // Neither PUT can finish until both independent types have reached S3.
+    let mut first = tokio::time::timeout(Duration::from_secs(10), async {
+        [
+            received.recv().await.unwrap(),
+            received.recv().await.unwrap(),
+        ]
+    })
+    .await
+    .expect("both types should upload concurrently");
+    first.sort();
+    assert_eq!(first, [vec!["o1", "o2"], vec!["p1", "p2"]]);
+    assert_eq!(
+        client.get(&status).send().await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    gate.add_permits(2);
+    let (code, _, manifest) = wait(&client, &status).await;
+    assert_eq!(code, StatusCode::OK, "{manifest}");
+    assert_eq!(received.try_recv().unwrap(), ["p3"]);
+    let files: Vec<_> = manifest["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            (
+                file["type"].as_str().unwrap(),
+                file["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(files, [("Observation", 2), ("Patient", 2), ("Patient", 1)]);
 }

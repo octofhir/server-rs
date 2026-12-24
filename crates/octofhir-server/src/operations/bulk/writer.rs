@@ -293,6 +293,19 @@ impl NdjsonWriter {
         })
     }
 
+    /// Disjoint resource types share the attempt prefix and S3 upload budget,
+    /// but never share an open file or rotation counters.
+    pub(super) fn for_independent_type(&self) -> Self {
+        Self {
+            base_path: self.base_path.clone(),
+            job_id: self.job_id,
+            file_prefix: self.file_prefix.clone(),
+            max_resources_per_file: self.max_resources_per_file,
+            bucket: self.bucket.clone(),
+            writers: Default::default(),
+        }
+    }
+
     fn type_writer(&mut self, key: &str) -> &mut TypeWriter {
         // The common case is repeated writes of the same type. Only build a path
         // and clone the destination when a type is first encountered.

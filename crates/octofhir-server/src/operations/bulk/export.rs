@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, stream};
 use octofhir_api::{ApiError, OperationOutcomeIssue};
 use octofhir_auth::smart::scopes::FhirOperation;
 use octofhir_core::fhir_reference::parse_reference;
@@ -648,6 +649,7 @@ impl ExportOperation {
                 "max_resources_per_file": self.config.max_resources_per_file,
                 "max_files_per_manifest": self.config.max_files_per_manifest,
                 "batch_size": self.config.batch_size,
+                "max_parallel_types": self.config.max_parallel_types,
                 "retention_hours": self.config.retention_hours,
             },
             "spec": self.config.spec_version,
@@ -963,6 +965,15 @@ pub async fn execute_bulk_export(
         None => None,
     };
     let config = params.get("config").ok_or("Missing config")?;
+    // Jobs submitted before this setting existed retain sequential execution.
+    let parallelism = config["max_parallel_types"]
+        .as_u64()
+        .unwrap_or(1)
+        .clamp(1, 16) as usize;
+    let parallel_s3 = bucket.is_some()
+        && parallelism > 1
+        && level == BulkExportLevel::System
+        && !export_params.allow_partial_manifests;
     let export_path = config
         .get("export_path")
         .and_then(|v| v.as_str())
@@ -1032,7 +1043,7 @@ pub async fn execute_bulk_export(
         "Exporting resource types"
     );
 
-    let mut run = ExportRun {
+    let new_run = |writer, sink| ExportRun {
         state: &state,
         context: &context,
         job_id,
@@ -1049,8 +1060,38 @@ pub async fn execute_bulk_export(
         mandatory: HashMap::new(),
         unplaced: 0,
     };
+    let mut run = new_run(writer, sink);
     if export_params.organize_output_by.is_some() {
         run.export_blocks(&resource_types, selected).await?;
+    } else if parallel_s3 && provenance.is_none() && resource_types.len() > 1 {
+        // Poll in the job task: cancellation drops outstanding branches and the
+        // execution claim stays in scope. Only the coordinator writes progress.
+        let mut order = resource_types.clone();
+        largest_first(&state, &mut order).await;
+        let mut pending = stream::iter(order)
+            .map(|name| {
+                let mut branch = new_run(
+                    run.writer.for_independent_type(),
+                    ManifestSink::Whole(Vec::new()),
+                );
+                async move {
+                    branch.export_one(&name, None).await?;
+                    let ManifestSink::Whole(files) = branch.sink else {
+                        unreachable!()
+                    };
+                    Ok::<_, String>(files)
+                }
+            })
+            .buffer_unordered(parallelism);
+        let mut completed = 0;
+        let mut output = Vec::new();
+        while let Some(files) = pending.next().await {
+            output.extend(files?);
+            completed += 1;
+            run.report_progress(completed, resource_types.len()).await;
+        }
+        // finish() stably sorts by type, preserving file order within each type.
+        run.sink = ManifestSink::Whole(output);
     } else {
         run.export_types(&resource_types, selected.as_deref())
             .await?;
@@ -1060,6 +1101,25 @@ pub async fn execute_bulk_export(
     let result = run.finish(&header).await?;
     tracing::info!(job_id = %job_id, "Bulk export completed");
     Ok(result)
+}
+
+/// Planner statistics are scheduling hints, never a filter. Missing or stale
+/// estimates must not exclude empty-looking tables or change authorization.
+async fn largest_first(state: &AppState, types: &mut [String]) {
+    let names: Vec<_> = types.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let rows = sqlx_core::query_as::query_as::<_, (String, i32)>(
+        "SELECT relname::text, relpages FROM pg_catalog.pg_class
+         WHERE relnamespace = 'public'::regnamespace AND relname = ANY($1::text[])",
+    )
+    .bind(names)
+    .fetch_all(&*state.db_pool)
+    .await;
+    if let Ok(rows) = rows {
+        let sizes: HashMap<_, _> = rows.into_iter().collect();
+        types.sort_by_cached_key(|name| {
+            std::cmp::Reverse(sizes.get(&name.to_ascii_lowercase()).copied().unwrap_or(0))
+        });
+    }
 }
 
 impl ExportRun<'_> {
@@ -1118,39 +1178,48 @@ impl ExportRun<'_> {
         }
     }
 
+    async fn export_one(
+        &mut self,
+        resource_type: &str,
+        selected: Option<&[String]>,
+    ) -> Result<(), String> {
+        let constraint =
+            export_membership_constraint(self.state, self.level, selected, resource_type)?;
+        let search = export_search_params(
+            resource_type,
+            self.params,
+            self.batch_size,
+            constraint,
+            self.started_at,
+        )?;
+        self.export_type(resource_type, &search).await?;
+        self.writer
+            .close(resource_type)
+            .await
+            .map_err(|error| format!("Failed to write resource: {error}"))?;
+        self.collect_closed().await
+    }
+
+    async fn report_progress(&self, completed: usize, total: usize) {
+        let progress = completed as f32 / total as f32;
+        if let Err(e) = self
+            .state
+            .async_job_manager
+            .update_progress(self.job_id, progress)
+            .await
+        {
+            tracing::warn!(error = %e, "Failed to update job progress");
+        }
+    }
+
     async fn export_types(
         &mut self,
         resource_types: &[String],
         selected: Option<&[String]>,
     ) -> Result<(), String> {
         for (index, resource_type) in resource_types.iter().enumerate() {
-            let constraint =
-                export_membership_constraint(self.state, self.level, selected, resource_type)?;
-            let search = export_search_params(
-                resource_type,
-                self.params,
-                self.batch_size,
-                constraint,
-                self.started_at,
-            )?;
-            self.export_type(resource_type, &search).await?;
-            self.writer
-                .close(resource_type)
-                .await
-                .map_err(|error| format!("Failed to write resource: {error}"))?;
-            self.collect_closed().await?;
-
-            // A failed branch fails the job; an incomplete export must never be
-            // presented as a successful manifest with an empty error list.
-            let progress = (index + 1) as f32 / resource_types.len() as f32;
-            if let Err(e) = self
-                .state
-                .async_job_manager
-                .update_progress(self.job_id, progress)
-                .await
-            {
-                tracing::warn!(error = %e, "Failed to update job progress");
-            }
+            self.export_one(resource_type, selected).await?;
+            self.report_progress(index + 1, resource_types.len()).await;
         }
         if self.provenance.is_some() {
             self.writer

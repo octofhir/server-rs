@@ -37,6 +37,16 @@ pub(in crate::operations::bulk) struct ObjectUpload {
     multipart: Option<Multipart>,
 }
 
+impl ExportBucket {
+    async fn upload_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.parts
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "S3 upload stopped".into())
+    }
+}
+
 impl ObjectUpload {
     pub(in crate::operations::bulk) fn new(bucket: Arc<ExportBucket>, url: Url) -> Self {
         Self {
@@ -73,6 +83,7 @@ impl ObjectUpload {
             upload.push(self.buffer).await?;
             return upload.complete().await;
         }
+        let _permit = self.bucket.upload_permit().await?;
         let hash = hex::encode(Sha256::digest(&self.buffer));
         let request = self
             .bucket
@@ -99,6 +110,7 @@ struct Multipart {
 
 impl Multipart {
     async fn start(bucket: Arc<ExportBucket>, mut url: Url) -> Result<Self, String> {
+        let _permit = bucket.upload_permit().await?;
         let request = bucket
             .client
             .post(url.clone())
@@ -145,12 +157,7 @@ impl Multipart {
             return Err("S3 part limit exceeded; lower max_resources_per_file".into());
         }
         let bucket = self.bucket.clone();
-        let permit = bucket
-            .parts
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "S3 upload stopped")?;
+        let permit = bucket.upload_permit().await?;
         let mut url = self.url.clone();
         url.query_pairs_mut()
             .append_pair("partNumber", &number.to_string());
@@ -189,6 +196,7 @@ impl Multipart {
         }
         xml.push_str("</CompleteMultipartUpload>");
         let hash = hex::encode(Sha256::digest(xml.as_bytes()));
+        let _permit = self.bucket.upload_permit().await?;
         let request = self
             .bucket
             .client

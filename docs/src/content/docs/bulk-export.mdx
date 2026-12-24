@@ -74,7 +74,7 @@ and allow its hostname in `server.outbound_allowlist`.
 Finished files are uploaded before they appear in the manifest. The manifest still
 uses OctoFHIR URLs. OctoFHIR authorizes downloads and streams the objects from the
 bucket. Files up to 8 MiB use one PUT. Larger files stream to S3 in 8 MiB parts,
-with at most two part requests in flight per job. NDJSON is not staged on disk.
+with at most two upload requests in flight across all types in a job. NDJSON is not staged on disk.
 Partial manifest pages still require a writable local directory.
 Configure a lifecycle rule to abort incomplete multipart uploads after crashes.
 Configure a bucket expiration policy for `bulk-export/` to
@@ -365,9 +365,16 @@ export_path = "./exports"          # where files are written
 retention_hours = 24               # files older than this are removed
 max_resources_per_file = 100000    # a new file starts after this many resources
 max_files_per_manifest = 100       # output files per manifest page
-batch_size = 1000                  # rows per database read
+batch_size = 5000                  # rows per database read, per active type
+max_parallel_types = 4             # concurrent types per system S3 export (1–16)
 min_poll_interval_ms = 1000        # 0 turns the 429 check off
 ```
+
+System exports to S3 start larger tables first when PostgreSQL statistics are
+available. Each active type has its own search page and file buffer. Set
+`max_parallel_types = 1` to reduce memory use or database load. Local exports,
+Patient and Group exports, partial manifests, patient blocks and exports with
+associated Provenance use the sequential path.
 
 ### Incremental exports
 
