@@ -170,7 +170,7 @@ of the original k6/export.js with EXPORT_STORAGE=server measured 89.38 MB/s
 with its default 2 s polling interval (4.046 s), and 104.70 MB/s at 100 ms.
 The short local sample does not establish a 100 MB/s floor on the full benchmark.
 For acceptance, keep the default polling interval and run the complete dataset
-on the target host. See [the runbook](vibe/s3-export-plan.md).
+on the target host.
 
 ## Competitor Comparison
 
