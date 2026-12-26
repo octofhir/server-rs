@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-auth"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -4347,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-auth-postgres"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "argon2",
  "async-trait",
@@ -4368,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-bulk"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "chrono",
  "dashmap",
@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-config"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "aes-gcm 0.10.3",
  "aes-gcm 0.11.1",
@@ -4449,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-core"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4573,7 +4573,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-service"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-db-postgres"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4725,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-graph"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "octofhir-core",
  "octofhir-fhirpath",
@@ -4737,7 +4737,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-graphql"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "async-graphql",
  "async-graphql-parser",
@@ -4778,7 +4778,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-measure"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "indexmap 2.14.2",
  "serde_json",
@@ -4796,7 +4796,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-notifications"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "async-trait",
  "hex",
@@ -4814,14 +4814,14 @@ dependencies = [
 
 [[package]]
 name = "octofhir-promql"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "promql-parser",
 ]
 
 [[package]]
 name = "octofhir-search"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4851,7 +4851,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-server"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5005,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-sof-output"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5016,7 +5016,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-storage"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "async-trait",
  "metrics",
@@ -5031,7 +5031,7 @@ dependencies = [
 
 [[package]]
 name = "octofhir-terminology-ops"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "serde",
  "serde_json",
