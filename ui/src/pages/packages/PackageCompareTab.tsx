@@ -18,7 +18,7 @@ import {
 	useDebouncedValue,
 } from "@octofhir/ui-kit";
 import { ArrowRight, Download, GitCompareArrows, Search as Magnifier } from "lucide-react";
-import { usePackageDiff, usePackageLookup, usePackageSearch, usePackages } from "@/shared/api/hooks";
+import { useCurrentUser, usePackageDiff, usePackageLookup, usePackageSearch, usePackages } from "@/shared/api/hooks";
 import { serverApi } from "@/shared/api/serverApi";
 import type {
 	PackageDiffChange,
@@ -28,6 +28,8 @@ import type {
 	PackageDiffRequest,
 	PackageDiffSeverity,
 } from "@/shared/api/types";
+import { installedPair } from "./impact";
+import { PackageImpactPanel } from "./PackageImpactPanel";
 import classes from "./PackageCompareTab.module.css";
 
 type Threshold = "breaking" | "warning" | "info";
@@ -138,12 +140,15 @@ const COLUMNS: DataTableColumn<ChangeRow>[] = [
 
 export function PackageCompareTab() {
 	const { data } = usePackages();
+	const { data: user } = useCurrentUser();
+	const [reviewBusy, setReviewBusy] = useState(false);
 	const installed = useMemo(() => data?.packages ?? [], [data]);
 	const installedNames = useMemo(() => [...new Set(installed.map((p) => p.name))].sort(), [installed]);
 	const [nameInput, setNameInput] = useState<string | null>(null);
 	const [chosenName, setChosenName] = useState<string | null>(null);
 	const [oldVersion, setOldVersion] = useState<string | null>(null);
 	const [newVersion, setNewVersion] = useState<string | null>(null);
+	const [rollback, setRollback] = useState(false);
 	const [request, setRequest] = useState<PackageDiffRequest | null>(null);
 	const [threshold, setThreshold] = useState<Threshold>("warning");
 	const [search, setSearch] = useState("");
@@ -227,13 +232,29 @@ export function PackageCompareTab() {
 		];
 	}, [report]);
 
+	const canReverse = Boolean(
+		name && oldValue && newValue && !reviewBusy && !diff.isFetching && !downloading &&
+		installedPair({ old: `${name}@${oldValue}`, new: `${name}@${newValue}` }, installed),
+	);
+
+	const previewRollback = () => {
+		if (!canReverse) return;
+		setOldVersion(newValue);
+		setNewVersion(oldValue);
+		setRequest(null);
+		setSearch("");
+		setRollback(true);
+	};
+
 	const compare = () => {
 		if (name && oldValue && newValue) {
+			setRollback(false);
 			setRequest({ old: `${name}@${oldValue}`, new: `${name}@${newValue}` });
 		}
 	};
 
 	const pickName = (value: string) => {
+		setRollback(false);
 		setChosenName(value);
 		setNameInput(value);
 		setOldVersion(null);
@@ -270,6 +291,7 @@ export function PackageCompareTab() {
 					placeholder="Package, e.g. hl7.fhir.us.core"
 					value={nameInput ?? name}
 					onChange={(value) => {
+						setRollback(false);
 						setNameInput(value);
 						setOldVersion(null);
 						setNewVersion(null);
@@ -285,7 +307,10 @@ export function PackageCompareTab() {
 					placeholder={lookup.isFetching ? "Loading…" : "Old version"}
 					data={versionOptions}
 					value={oldValue}
-					onChange={setOldVersion}
+					onChange={(value) => {
+						setRollback(false);
+						setOldVersion(value);
+					}}
 					searchable
 					className={classes.select}
 				/>
@@ -295,17 +320,23 @@ export function PackageCompareTab() {
 					placeholder={lookup.isFetching ? "Loading…" : "New version"}
 					data={versionOptions}
 					value={newValue}
-					onChange={setNewVersion}
+					onChange={(value) => {
+						setRollback(false);
+						setNewVersion(value);
+					}}
 					searchable
 					className={classes.select}
 				/>
 				<Button
 					leftSection={<GitCompareArrows size={14} />}
 					onClick={compare}
-					disabled={!name || !oldValue || !newValue || sameChoice}
+					disabled={!name || !oldValue || !newValue || sameChoice || reviewBusy}
 					loading={diff.isFetching}
 				>
 					Compare
+				</Button>
+				<Button variant="outline" onClick={previewRollback} disabled={!canReverse}>
+					Preview rollback
 				</Button>
 				{report && (
 					<DropdownMenu
@@ -335,7 +366,13 @@ export function PackageCompareTab() {
 				</Alert>
 			)}
 
-			{!report && !diff.isFetching && !diff.error && (
+			{rollback && (
+				<Alert color="blue" variant="light" title="Rollback preview">
+					Only the comparison direction changed. No packages were activated and no records were changed.
+					Choose Compare, then select a shared profile and start a new review for this direction.
+				</Alert>
+			)}
+			{!rollback && !report && !diff.isFetching && !diff.error && (
 				<EmptyState
 					image={<GitCompareArrows size={22} />}
 					title="Compare two package versions"
@@ -346,6 +383,15 @@ export function PackageCompareTab() {
 			{report && (
 				<>
 					<StatGrid items={stats} />
+					{user && (!user.roles || user.roles.some((role) => role === "admin" || role === "superuser")) && (
+						<PackageImpactPanel
+							key={JSON.stringify([user.sub, report.old, report.new])}
+							report={report}
+							installed={installed}
+							current={report.old === `${name}@${oldValue}` && report.new === `${name}@${newValue}`}
+							onBusy={setReviewBusy}
+						/>
+					)}
 					{report.notes && report.notes.length > 0 && (
 						<Alert color="blue" variant="light" title="Notes">
 							<ul className={classes.notes}>

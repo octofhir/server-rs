@@ -617,6 +617,7 @@ export interface PackageDiffProfile {
   title?: string;
   type_name: string;
   status: "added" | "removed" | "changed" | "unchanged";
+  replaces?: string;
   old_version?: string;
   new_version?: string;
   file: string;
@@ -639,6 +640,36 @@ export interface PackageDiffRequest {
 }
 
 export type PackageDiffDownloadFormat = "markdown" | "sarif" | "text";
+
+export interface PackageImpactRequest {
+  old: string;
+  new: string;
+  profile: string;
+  resourceType: string;
+  limit: number;
+}
+
+export interface PackageImpactJob {
+  id: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  summary: {
+    total: number;
+    previouslyValid: number;
+    newlyInvalid: number;
+    newlyValid: number;
+    unchangedValid: number;
+    unchangedInvalid: number;
+    unresolved: number;
+  };
+  truncated: boolean;
+  reportsTruncated: boolean;
+  graphDigest?: string;
+  affected: Array<{
+    id: string;
+    status: "newly_invalid" | "unresolved";
+    issues: Array<{ side?: "before" | "after"; code: string; path: Array<string | number> }>;
+  }>;
+}
 
 export interface PackageInstallResponse {
   success: boolean;

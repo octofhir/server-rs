@@ -178,6 +178,22 @@ impl OperationContext {
         })
     }
 
+    /// Delegate an authorized operation to a worker with a refreshed principal.
+    pub(crate) fn for_delegation(auth: Arc<AuthContext>) -> Self {
+        Self {
+            auth: Some(auth),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            if_match: None,
+            request_url: String::new(),
+            respond_async: false,
+            lenient: false,
+            separate_status: false,
+            is_get: false,
+            accept: None,
+            content_type: None,
+        }
+    }
+
     pub(crate) async fn for_job(
         state: &AppState,
         job_id: uuid::Uuid,
@@ -871,22 +887,9 @@ impl OperationContext {
         resource_type: &str,
         params: &SearchParams,
     ) -> Result<SearchResult, OperationError> {
-        let result = match self.plan_search(state, resource_type, params).await? {
-            SearchPlan::Direct(params) => {
-                self.query_raw_on(state, resource_type, &params, true)
-                    .await?
-            }
-            SearchPlan::Snapshots(params, prepared) => {
-                prepared
-                    .execute(
-                        state,
-                        &[resource_type],
-                        &params,
-                        Self::raw_search_options(state),
-                    )
-                    .await?
-            }
-        };
+        let result = self
+            .search_raw_primary(state, resource_type, params)
+            .await?;
         Ok(SearchResult {
             entries: result
                 .entries
@@ -906,8 +909,34 @@ impl OperationContext {
         resource_type: &str,
         params: &SearchParams,
     ) -> Result<octofhir_storage::RawSearchResult, OperationError> {
+        self.search_raw_on(state, resource_type, params, false)
+            .await
+    }
+
+    /// Read the authorized page from the primary when a replica could still
+    /// expose a resource that has been deleted or whose visibility changed.
+    pub(crate) async fn search_raw_primary(
+        &self,
+        state: &AppState,
+        resource_type: &str,
+        params: &SearchParams,
+    ) -> Result<octofhir_storage::RawSearchResult, OperationError> {
+        self.search_raw_on(state, resource_type, params, true).await
+    }
+
+    async fn search_raw_on(
+        &self,
+        state: &AppState,
+        resource_type: &str,
+        params: &SearchParams,
+        primary: bool,
+    ) -> Result<octofhir_storage::RawSearchResult, OperationError> {
         match self.plan_search(state, resource_type, params).await? {
-            SearchPlan::Direct(params) => self.query_raw(state, resource_type, &params).await,
+            SearchPlan::Direct(params) => {
+                self.query_raw_on(state, resource_type, &params, primary)
+                    .await
+            }
+            // Snapshot policy evaluation already uses the primary.
             SearchPlan::Snapshots(params, prepared) => Ok(prepared
                 .execute(
                     state,

@@ -780,6 +780,9 @@ impl Default for FhirSettings {
 /// Canonical package configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackagesConfig {
+    /// Allow administrator-initiated local revalidation against two installed guides.
+    #[serde(default)]
+    pub impact_enabled: bool,
     /// Never contact package registries or direct package URLs.
     /// Explicit pinned S3 sources remain allowed. Exact dependency versions must
     /// be installed, supplied by configured sources, or present in the archive cache.

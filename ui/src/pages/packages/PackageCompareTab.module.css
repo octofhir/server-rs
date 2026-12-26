@@ -73,3 +73,36 @@
 	white-space: nowrap;
 	display: block;
 }
+
+.impact {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 8px;
+	border: 1px solid var(--octo-border-subtle);
+	border-radius: 8px;
+	background: var(--octo-surface-1);
+	padding: 12px;
+	overflow-wrap: anywhere;
+}
+
+.impactControls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-end;
+	gap: 8px;
+}
+
+.records {
+	max-height: 220px;
+	overflow: auto;
+	line-height: 1.6;
+}
+
+.records summary {
+	cursor: pointer;
+	font-size: var(--octo-font-size-sm, 12px);
+}
+
+.impactControls > * {
+	max-width: 100%;
+}

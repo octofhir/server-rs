@@ -136,6 +136,7 @@ pub struct AppStateInner {
     pub handler_registry: Arc<crate::gateway::HandlerRegistry>,
     /// Compartment registry for compartment-based search
     pub compartment_registry: Arc<crate::compartments::CompartmentRegistry>,
+    pub(crate) package_reviews: crate::package_impact::Reviews,
     /// Async job manager for FHIR asynchronous request pattern
     pub async_job_manager: Arc<crate::async_jobs::AsyncJobManager>,
     /// Application configuration for runtime access
@@ -2072,6 +2073,7 @@ async fn build_app_with_runtime(
         json_schema_cache: Arc::new(dashmap::DashMap::new()),
         bulk_poll_gate: Arc::default(),
         search_pages: Arc::default(),
+        package_reviews: crate::package_impact::Reviews::new(background.clone()),
         internal_router: Arc::default(),
         resource_cache,
         query_cache: Some(Arc::new(octofhir_search::QueryCache::new(
@@ -2510,6 +2512,14 @@ fn build_router(state: AppState, body_limit: usize, compression: bool) -> Router
             get(handlers::api_packages_lookup),
         )
         .route("/api/packages/search", get(handlers::api_packages_search))
+        .route(
+            "/api/packages/impact",
+            axum::routing::post(crate::package_impact::start),
+        )
+        .route(
+            "/api/packages/impact/{id}",
+            get(crate::package_impact::status).delete(crate::package_impact::cancel),
+        )
         .route(
             "/api/packages/diff",
             axum::routing::post(crate::package_diff::api_packages_diff),

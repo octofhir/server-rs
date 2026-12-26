@@ -15,6 +15,7 @@ import type {
   OperationsResponse,
   OperationUpdateRequest,
   PackageDetailResponse,
+  PackageImpactRequest,
   PackageInstallRequest,
   PackageInstallResponse,
   PackageListResponse,
@@ -35,6 +36,7 @@ import type {
   TerminateQueryRequest,
   TerminateQueryResponse,
 } from "./types";
+import { readImpactJob } from "./packageImpact";
 import { authInterceptor } from "./authInterceptor";
 import { refreshAuthSession } from "./authSession";
 import { isRecord } from "./guards";
@@ -1108,6 +1110,25 @@ class ServerApiClient {
       { timeoutMs: 120000 }
     );
     return assertResponse(response.data, isPackageDiffReport, "diffPackages");
+  }
+
+  // Keep impact reports out of the query cache and browser HTTP cache.
+  async startPackageImpact(request: PackageImpactRequest) {
+    const { old, new: next, profile, resourceType, limit } = request;
+    const response = await this.request("/api/packages/impact", {
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify({ old, new: next, profile, resourceType, limit }),
+    });
+    return readImpactJob(response.data);
+  }
+
+  async packageImpactStatus(id: string, method: "GET" | "DELETE" = "GET") {
+    const response = await this.request(`/api/packages/impact/${encodeURIComponent(id)}`, {
+      method,
+      cache: "no-store",
+    });
+    return readImpactJob(response.data, id);
   }
 
   /** The same diff as Markdown, SARIF or text, to save as a file. */

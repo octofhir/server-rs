@@ -48,6 +48,7 @@ pub mod observability;
 pub mod operation_registry;
 pub mod operations;
 pub mod package_diff;
+mod package_impact;
 mod package_source;
 pub mod patch;
 pub mod prometheus;
