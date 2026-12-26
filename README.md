@@ -125,6 +125,11 @@ just test-suite json_acceptance # One integration binary (requires Docker)
 just test                      # Full workspace with all features
 ```
 
+For local development with [Forge](https://github.com/0xtlt/forge), run
+`forge doctor`, then `just forge-build-api` to build or `just forge-api` to build
+and start the server. Both use the same API features and keep their artifacts
+in `target/forge-dev`. The default commands, CI and Docker builds use Cargo.
+
 The local API skips the embedded console, GraphQL, language servers and Parquet.
 FHIR REST, authentication, validation, CQL and the JSON, NDJSON and CSV outputs of
 SQL on FHIR remain available. The Docker image and regular Cargo builds include

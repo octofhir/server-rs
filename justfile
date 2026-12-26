@@ -32,6 +32,15 @@ api_flags := "--locked --profile dev-fast -p octofhir-server --no-default-featur
 build-api:
     OCTOFHIR_EMBED_GIT_INFO=0 cargo build {{api_flags}} --bin octofhir-server
 
+# Optional local Forge build. Keep its compiler artifacts separate from Cargo.
+forge-build-api:
+    CARGO_TARGET_DIR="$PWD/target/forge-dev" OCTOFHIR_EMBED_GIT_INFO=0 forge build {{api_flags}} --bin octofhir-server
+
+# Start the Forge-built API with the same configuration as just api.
+[positional-arguments]
+forge-api *args: forge-build-api
+    OCTOFHIR_CONFIG={{quote(CONFIG)}} ./target/forge-dev/dev-fast/octofhir-server "$@"
+
 # Start the API without a frontend build. Use just ui-dev in a second terminal.
 api:
     OCTOFHIR_CONFIG={{CONFIG}} OCTOFHIR_EMBED_GIT_INFO=0 cargo run {{api_flags}} --bin octofhir-server
