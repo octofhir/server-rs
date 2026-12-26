@@ -10,7 +10,8 @@ This guide will get you from zero to a running FHIR server in about 5 minutes.
 ## Prerequisites
 
 - Docker and Docker Compose (recommended for quick start)
-- Rust 1.98+
+- Rust 1.98+ and just
+- Node.js and pnpm for the web console
 
 ## Quick Start with Docker Compose
 
@@ -40,11 +41,12 @@ Just want to run it? The server image is published as
 3. **Run the server**
 
    ```bash
-   cargo run
+   just run
    ```
 
-   The first build takes a few minutes; later runs start in seconds. Use `cargo run --release`
-   for benchmarks.
+   This builds the console and embeds it in the API binary. For backend work,
+   use `just api` to skip Node.js, pnpm and the UI build. Use `cargo run --release`
+   with a built console for benchmarks.
 
 4. **Verify it's running**
 
@@ -143,18 +145,19 @@ See the [Configuration Reference](/server-rs/configuration/) for all available o
 
 ## Development Setup
 
-For active development with hot reload:
+Run `just dev` for the API with hot reload after installing `cargo-watch`.
+For frontend work run `just ui-install` once, then `just ui-dev` in a second
+terminal. Open http://localhost:4000/ui/ for the development console. To use
+the prebuilt console on the API port instead, run `just dev-bundled`.
 
 ```bash
-# Install cargo-watch
-cargo install cargo-watch
-
-# Run with auto-reload
-cargo watch -x 'run --bin octofhir-server'
-
-# Or use just
-just dev
+just check-api
+just test-api validation_skip
+just test-suite json_acceptance
 ```
+
+These targeted commands share the API's `dev-fast` profile. Run `just test`
+for all workspace tests with all features and a built console.
 
 ## Web Console
 

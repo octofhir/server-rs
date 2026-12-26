@@ -196,11 +196,7 @@ async fn auth_helpers_preserve_global_fhir_revisions_and_atomic_code_consumption
             .resource,
         previous
     );
-    shutdown.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), handle)
-        .await
-        .unwrap()
-        .unwrap();
+    stop_server(shutdown, handle).await;
     pool.close().await;
 }
 
@@ -209,7 +205,8 @@ async fn configured_fhir_version_aliases_preserve_models_search_and_warm_caches(
     use octofhir_db_postgres::PostgresPackageStore;
     use sqlx_core::{query::query, query_scalar::query_scalar};
 
-    let (_container, postgres_url) = start_postgres().await;
+    // This scenario must populate the schema cache itself with a numeric release.
+    let (_container, postgres_url) = fixture_database(false).await;
     let mut config = create_config(&postgres_url);
     config.fhir.version = "4.0.1".into();
     config.validate().unwrap();
@@ -226,11 +223,7 @@ async fn configured_fhir_version_aliases_preserve_models_search_and_warm_caches(
     let etag = response.headers()["etag"].clone();
     let last_modified = response.headers()["last-modified"].clone();
     let saved: Value = response.json().await.unwrap();
-    shutdown.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), handle)
-        .await
-        .unwrap()
-        .unwrap();
+    stop_server(shutdown, handle).await;
 
     let pool = sqlx_postgres::PgPoolOptions::new()
         .max_connections(3)
@@ -321,11 +314,7 @@ async fn configured_fhir_version_aliases_preserve_models_search_and_warm_caches(
                 .await
                 .unwrap();
         assert_eq!(wrong_keys, 0);
-        shutdown.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
-            .await
-            .unwrap()
-            .unwrap();
+        stop_server(shutdown, handle).await;
     }
     pool.close().await;
 }
@@ -336,7 +325,7 @@ async fn validate_honors_explicit_profiles_in_query_and_parameters() {
     let (_container, postgres_url) = start_postgres().await;
     let mut config = create_config(&postgres_url);
     config.cql.enabled = true;
-    let (base, shutdown, _server) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::new();
     let resource = json!({"resourceType":"Patient","active":true});
     let response = client
@@ -468,7 +457,7 @@ async fn validate_honors_explicit_profiles_in_query_and_parameters() {
             .iter()
             .any(|issue| issue["severity"] == "error")
     );
-    let _ = shutdown.send(());
+    stop_server(shutdown, handle).await;
 }
 
 async fn send_bundle(
@@ -487,12 +476,8 @@ async fn send_bundle(
     (status, response.json().await.unwrap())
 }
 
-#[tokio::test]
-async fn conditional_match_cardinality_ignores_result_controls_and_decodes_identifiers() {
+async fn conditional_match_cardinality_ignores_result_controls_and_decodes_identifiers(base: &str) {
     use reqwest::StatusCode;
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown, _server) = start_server(&config).await;
     let client = reqwest::Client::new();
     let mut ids = Vec::new();
     for _ in 0..2 {
@@ -535,7 +520,7 @@ async fn conditional_match_cardinality_ignores_result_controls_and_decodes_ident
         for kind in ["batch", "transaction"] {
             let (status, body) = send_bundle(
                 &client,
-                &base,
+                base,
                 kind,
                 json!([{"request":{"method":"DELETE","url":url}}]),
             )
@@ -551,7 +536,7 @@ async fn conditional_match_cardinality_ignores_result_controls_and_decodes_ident
         }
     }
     for id in ids {
-        assert!(resource_exists(&client, &base, "Patient", &id).await);
+        assert!(resource_exists(&client, base, "Patient", &id).await);
     }
 
     let response = client.post(format!("{base}/Patient"))
@@ -559,17 +544,16 @@ async fn conditional_match_cardinality_ignores_result_controls_and_decodes_ident
         .send().await.unwrap();
     let patient: Value = response.json().await.unwrap();
     let id = patient["id"].as_str().unwrap();
-    let (_, body) = send_bundle(&client, &base, "transaction", json!([{
+    let (_, body) = send_bundle(&client, base, "transaction", json!([{
         "request":{"method":"PUT","url":"Patient?identifier=urn%3Atest%7Cunique&_count=0&_offset=100"},
         "resource":{"resourceType":"Patient","id":id,"active":false,"identifier":[{"system":"urn:test","value":"unique"}]}
     }])).await;
     assert_eq!(body["entry"][0]["response"]["status"], "200 OK", "{body}");
     assert_eq!(body["entry"][0]["resource"]["id"], id, "{body}");
     assert_eq!(
-        read_resource(&client, &base, "Patient", id).await.unwrap()["active"],
+        read_resource(&client, base, "Patient", id).await.unwrap()["active"],
         false
     );
-    let _ = shutdown.send(());
 }
 
 #[tokio::test]
@@ -577,7 +561,7 @@ async fn bundle_writes_follow_identity_validation_patch_and_version_contracts() 
     use reqwest::StatusCode;
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown, _server) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -803,7 +787,7 @@ async fn bundle_writes_follow_identity_validation_patch_and_version_contracts() 
         &format!("{}/fhir", config.base_url()),
     ))
     .await;
-    let _ = shutdown.send(());
+    stop_server(shutdown, handle).await;
 }
 
 async fn transaction_etag_contracts(client: &reqwest::Client, base: &str, advertised_base: &str) {
@@ -1060,44 +1044,109 @@ async fn transaction_etag_contracts(client: &reqwest::Client, base: &str, advert
 // Test Infrastructure
 // =============================================================================
 
-struct PostgresFixture {
+struct Cluster {
     _container: ContainerAsync<Postgres>,
-    _isolation: tokio::sync::OwnedMutexGuard<()>,
+    port: u16,
+    previous_db: Option<String>,
+    catalog_ready: bool,
 }
 
-async fn start_postgres() -> (PostgresFixture, String) {
-    // Canonical packages are process-global. Hold isolation for the whole
-    // fixture, including container startup and teardown, rather than starting
-    // every database while its test waits to initialize the server.
-    static FIXTURE_LOCK: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> =
-        std::sync::OnceLock::new();
-    let isolation = FIXTURE_LOCK
-        .get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-        .lock_owned()
-        .await;
-    // Match production PG (docker-compose postgres:18). The migration needs
-    // PG14+ for tstzmultirange and the jsonpath[] date-extraction overloads;
-    // the testcontainers default (11-alpine) lacks both.
-    let container = Postgres::default()
-        .with_tag("18-alpine")
-        .start()
-        .await
-        .expect("start postgres container");
+type SharedCluster = tokio::sync::Mutex<Option<Cluster>>;
 
-    let host_port = container.get_host_port_ipv4(5432).await.expect("get port");
-    let url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        host_port
-    );
+// Waiting tests hold strong references, so the last test drops the container
+// even on unwinding. A filtered test also works without a suite-level teardown.
+fn shared_cluster() -> Arc<SharedCluster> {
+    static ACTIVE: std::sync::Mutex<std::sync::Weak<SharedCluster>> =
+        std::sync::Mutex::new(std::sync::Weak::new());
+    let mut active = ACTIVE.lock().unwrap();
+    if let Some(cluster) = active.upgrade() {
+        return cluster;
+    }
+    let cluster = Arc::new(SharedCluster::new(None));
+    *active = Arc::downgrade(&cluster);
+    cluster
+}
 
-    (
-        PostgresFixture {
+async fn start_postgres() -> (tokio::sync::OwnedMutexGuard<Option<Cluster>>, String) {
+    fixture_database(true).await
+}
+
+async fn fixture_database(
+    reuse_catalog: bool,
+) -> (tokio::sync::OwnedMutexGuard<Option<Cluster>>, String) {
+    use sqlx_core::{connection::Connection, query::query, sql_str::AssertSqlSafe};
+    use sqlx_postgres::PgConnection;
+
+    // Keep the guard for the whole test: the canonical registry is global.
+    let mut guard = shared_cluster().lock_owned().await;
+    if guard.is_none() {
+        // PG14+ is required for tstzmultirange. Match production PG18.
+        let container = Postgres::default()
+            .with_tag("18-alpine")
+            .start()
+            .await
+            .expect("start postgres container");
+        let port = container.get_host_port_ipv4(5432).await.expect("get port");
+        *guard = Some(Cluster {
             _container: container,
-            _isolation: isolation,
-        },
-        url,
-    )
+            port,
+            previous_db: None,
+            catalog_ready: false,
+        });
+    }
+
+    let cluster = guard.as_mut().unwrap();
+    let root = format!("postgres://postgres:postgres@127.0.0.1:{}", cluster.port);
+    let mut conn = PgConnection::connect(&format!("{root}/postgres"))
+        .await
+        .expect("connect to disposable cluster");
+    // Only internally generated identifiers reach this DDL. Reclaim the last
+    // database (including any leftover pool sessions) before the next migration.
+    if let Some(previous) = &cluster.previous_db {
+        query(AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {previous} WITH (FORCE)"
+        )))
+        .execute(&mut conn)
+        .await
+        .expect("drop previous fixture database");
+    }
+    // Prepare only migrations and the pinned R4 catalog. Never copy a database
+    // that a server has served requests from, even after a failed test.
+    if reuse_catalog && !cluster.catalog_ready {
+        query("CREATE DATABASE tx_catalog")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let config = create_config(&format!("{root}/tx_catalog"));
+        drop(
+            octofhir_server::canonical::init_from_config_async(&config)
+                .await
+                .expect("prepare transaction test catalog"),
+        );
+        query("ALTER DATABASE tx_catalog ALLOW_CONNECTIONS false")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        query("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = 'tx_catalog'")
+            .execute(&mut conn).await.unwrap();
+        cluster.catalog_ready = true;
+    }
+    let db = format!("tx_{}", uuid::Uuid::new_v4().simple());
+    let template = if reuse_catalog {
+        "tx_catalog"
+    } else {
+        "template0"
+    };
+    query(AssertSqlSafe(format!(
+        "CREATE DATABASE {db} TEMPLATE {template}"
+    )))
+    .execute(&mut conn)
+    .await
+    .expect("create isolated fixture database");
+    conn.close().await.expect("close fixture admin connection");
+    let url = format!("{root}/{db}");
+    cluster.previous_db = Some(db);
+    (guard, url)
 }
 
 fn create_config(postgres_url: &str) -> AppConfig {
@@ -1146,14 +1195,23 @@ async fn start_server(
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
 
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
+        axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = rx.await;
             })
-            .await;
+            .await
+            .expect("serve transaction test");
     });
 
     (format!("http://{addr}/fhir"), tx, server)
+}
+
+async fn stop_server(shutdown: tokio::sync::oneshot::Sender<()>, handle: JoinHandle<()>) {
+    shutdown.send(()).expect("signal server shutdown");
+    tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+        .await
+        .expect("server shutdown timed out")
+        .expect("server task failed");
 }
 
 /// Helper to check if a resource exists
@@ -1199,10 +1257,18 @@ async fn read_resource(
 // =============================================================================
 
 #[tokio::test]
-async fn test_transaction_commit_all_creates() {
+async fn test_transaction_commit_creates_mixed_operations_delete_and_patch() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
+    test_transaction_commit_all_creates(&base, &config).await;
+    test_transaction_commit_mixed_operations(&base).await;
+    test_transaction_with_delete(&base).await;
+    test_transaction_patch_entry(&base).await;
+    stop_server(shutdown, handle).await;
+}
+
+async fn test_transaction_commit_all_creates(base: &str, config: &AppConfig) {
     let client = reqwest::Client::new();
 
     // Transaction bundle with multiple CREATE operations
@@ -1238,7 +1304,7 @@ async fn test_transaction_commit_all_creates() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -1280,17 +1346,11 @@ async fn test_transaction_commit_all_creates() {
             entry["response"]["lastModified"],
             resource["meta"]["lastUpdated"]
         );
-        assert!(resource_exists(&client, &base, resource_type, id).await);
+        assert!(resource_exists(&client, base, resource_type, id).await);
     }
-
-    let _ = shutdown_tx.send(());
 }
 
-#[tokio::test]
-async fn test_transaction_commit_mixed_operations() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_transaction_commit_mixed_operations(base: &str) {
     let client = reqwest::Client::new();
 
     // First create a patient
@@ -1344,7 +1404,7 @@ async fn test_transaction_commit_mixed_operations() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -1357,14 +1417,12 @@ async fn test_transaction_commit_mixed_operations() {
     );
 
     // Verify patient was updated
-    let updated_patient = read_resource(&client, &base, "Patient", patient_id)
+    let updated_patient = read_resource(&client, base, "Patient", patient_id)
         .await
         .expect("patient should exist");
 
     let given = &updated_patient["name"][0]["given"][0];
     assert_eq!(given, "Updated", "Patient name should be updated");
-
-    let _ = shutdown_tx.send(());
 }
 
 // =============================================================================
@@ -1372,10 +1430,17 @@ async fn test_transaction_commit_mixed_operations() {
 // =============================================================================
 
 #[tokio::test]
-async fn test_transaction_rollback_on_invalid_reference() {
+async fn test_transaction_rollback_preserves_data_on_invalid_reference_or_resource() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
+    test_transaction_rollback_on_invalid_reference(&base).await;
+    test_transaction_rollback_preserves_existing_data(&base).await;
+    test_transaction_invalid_resource_returns_422_and_rolls_back(&base).await;
+    stop_server(shutdown, handle).await;
+}
+
+async fn test_transaction_rollback_on_invalid_reference(base: &str) {
     let client = reqwest::Client::new();
 
     // Transaction with invalid reference - should rollback all
@@ -1411,7 +1476,7 @@ async fn test_transaction_rollback_on_invalid_reference() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -1439,15 +1504,9 @@ async fn test_transaction_rollback_on_invalid_reference() {
         total, 0,
         "Patient should be rolled back when transaction fails"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
-#[tokio::test]
-async fn test_transaction_rollback_preserves_existing_data() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_transaction_rollback_preserves_existing_data(base: &str) {
     let client = reqwest::Client::new();
 
     // First create a patient that should NOT be affected by failed transaction
@@ -1498,7 +1557,7 @@ async fn test_transaction_rollback_preserves_existing_data() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -1512,7 +1571,7 @@ async fn test_transaction_rollback_preserves_existing_data() {
     );
 
     // Verify original patient is unchanged
-    let preserved = read_resource(&client, &base, "Patient", patient_id)
+    let preserved = read_resource(&client, base, "Patient", patient_id)
         .await
         .expect("patient should still exist");
 
@@ -1521,8 +1580,6 @@ async fn test_transaction_rollback_preserves_existing_data() {
         given, "Original",
         "Patient should be unchanged after rollback"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
 // =============================================================================
@@ -1533,7 +1590,7 @@ async fn test_transaction_rollback_preserves_existing_data() {
 async fn bundle_entry_validation_preserves_transaction_atomicity() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::new();
 
     for bundle_type in ["transaction", "batch"] {
@@ -1588,14 +1645,20 @@ async fn bundle_entry_validation_preserves_transaction_atomicity() {
     assert_eq!(bundle["type"], "batch-response");
     assert_eq!(bundle["entry"][0]["response"]["status"], "201 Created");
     assert_eq!(bundle["entry"][1]["response"]["status"], "400 Bad Request");
-    shutdown.send(()).unwrap();
+    stop_server(shutdown, handle).await;
 }
 
 #[tokio::test]
-async fn test_batch_partial_failure() {
+async fn test_batch_partial_failure_preserves_successful_siblings() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
+    test_batch_partial_failure(&base).await;
+    test_batch_invalid_resource_per_entry_422_siblings_persist(&base).await;
+    stop_server(shutdown, handle).await;
+}
+
+async fn test_batch_partial_failure(base: &str) {
     let client = reqwest::Client::new();
 
     // Batch with one valid and one invalid operation
@@ -1629,7 +1692,7 @@ async fn test_batch_partial_failure() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -1665,15 +1728,19 @@ async fn test_batch_partial_failure() {
         total > 0,
         "Successful batch entry should persist despite other failures"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
 #[tokio::test]
-async fn test_transaction_prefer_return_minimal_omits_mutation_resources() {
+async fn test_transaction_and_batch_prefer_return_minimal_omit_mutation_resources() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
+    test_transaction_prefer_return_minimal_omits_mutation_resources(&base).await;
+    test_batch_prefer_return_minimal_omits_mutation_resources(&base).await;
+    stop_server(shutdown, handle).await;
+}
+
+async fn test_transaction_prefer_return_minimal_omits_mutation_resources(base: &str) {
     let client = reqwest::Client::new();
 
     let patient = json!({
@@ -1718,7 +1785,7 @@ async fn test_transaction_prefer_return_minimal_omits_mutation_resources() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .header("prefer", "return=minimal")
         .json(&bundle)
@@ -1739,15 +1806,9 @@ async fn test_transaction_prefer_return_minimal_omits_mutation_resources() {
         entries[1]["resource"]["entry"][0]["resource"]["name"][0]["given"][0],
         "After"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
-#[tokio::test]
-async fn test_batch_prefer_return_minimal_omits_mutation_resources() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_batch_prefer_return_minimal_omits_mutation_resources(base: &str) {
     let client = reqwest::Client::new();
 
     let bundle = json!({
@@ -1768,7 +1829,7 @@ async fn test_batch_prefer_return_minimal_omits_mutation_resources() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .header("prefer", "return=minimal")
         .json(&bundle)
@@ -1799,8 +1860,6 @@ async fn test_batch_prefer_return_minimal_omits_mutation_resources() {
         .expect("search request");
     let search_bundle: Value = search_resp.json().await.expect("parse search response");
     assert_eq!(search_bundle["total"].as_u64().unwrap_or(0), 1);
-
-    let _ = shutdown_tx.send(());
 }
 
 // =============================================================================
@@ -1811,7 +1870,7 @@ async fn test_batch_prefer_return_minimal_omits_mutation_resources() {
 async fn test_concurrent_transactions_isolation() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::new();
 
     // Create initial patient
@@ -1922,7 +1981,7 @@ async fn test_concurrent_transactions_isolation() {
         "Final state should reflect one of the transactions"
     );
 
-    let _ = shutdown_tx.send(());
+    stop_server(shutdown, handle).await;
 }
 
 // =============================================================================
@@ -1933,7 +1992,7 @@ async fn test_concurrent_transactions_isolation() {
 async fn test_transaction_internal_reference_resolution() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::new();
 
     // Transaction with internal references (urn:uuid)
@@ -2050,18 +2109,14 @@ async fn test_transaction_internal_reference_resolution() {
         encounter_id
     );
 
-    let _ = shutdown_tx.send(());
+    stop_server(shutdown, handle).await;
 }
 
 // =============================================================================
 // Transaction with Delete Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_transaction_with_delete() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_transaction_with_delete(base: &str) {
     let client = reqwest::Client::new();
 
     // First create a patient
@@ -2106,7 +2161,7 @@ async fn test_transaction_with_delete() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2120,7 +2175,7 @@ async fn test_transaction_with_delete() {
 
     // Verify deleted patient no longer exists
     assert!(
-        !resource_exists(&client, &base, "Patient", patient_id).await,
+        !resource_exists(&client, base, "Patient", patient_id).await,
         "Deleted patient should not exist"
     );
 
@@ -2136,8 +2191,6 @@ async fn test_transaction_with_delete() {
     let total = search_bundle["total"].as_u64().unwrap_or(0);
 
     assert_eq!(total, 1, "New patient should exist");
-
-    let _ = shutdown_tx.send(());
 }
 
 // =============================================================================
@@ -2145,10 +2198,18 @@ async fn test_transaction_with_delete() {
 // =============================================================================
 
 #[tokio::test]
-async fn test_transaction_conditional_create() {
+async fn test_transaction_conditional_create_update_delete_and_match_cardinality() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
+    test_transaction_conditional_create(&base).await;
+    test_transaction_conditional_update(&base).await;
+    test_transaction_conditional_delete(&base).await;
+    conditional_match_cardinality_ignores_result_controls_and_decodes_identifiers(&base).await;
+    stop_server(shutdown, handle).await;
+}
+
+async fn test_transaction_conditional_create(base: &str) {
     let client = reqwest::Client::new();
 
     // First create a patient with a specific identifier
@@ -2190,7 +2251,7 @@ async fn test_transaction_conditional_create() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2220,15 +2281,9 @@ async fn test_transaction_conditional_create() {
         total, 1,
         "Should have exactly one patient with this identifier"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
-#[tokio::test]
-async fn test_transaction_conditional_update() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_transaction_conditional_update(base: &str) {
     let client = reqwest::Client::new();
 
     let patient = json!({
@@ -2266,7 +2321,7 @@ async fn test_transaction_conditional_update() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2295,15 +2350,9 @@ async fn test_transaction_conditional_update() {
         search_bundle["entry"][0]["resource"]["name"][0]["given"][0],
         "After"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
-#[tokio::test]
-async fn test_transaction_conditional_delete() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_transaction_conditional_delete(base: &str) {
     let client = reqwest::Client::new();
 
     let patient = json!({
@@ -2336,7 +2385,7 @@ async fn test_transaction_conditional_delete() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2361,15 +2410,9 @@ async fn test_transaction_conditional_delete() {
 
     let search_bundle: Value = search_resp.json().await.expect("parse");
     assert_eq!(search_bundle["total"].as_u64().unwrap_or(0), 0);
-
-    let _ = shutdown_tx.send(());
 }
 
-#[tokio::test]
-async fn test_transaction_patch_entry() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_transaction_patch_entry(base: &str) {
     let client = reqwest::Client::new();
 
     let patient = json!({
@@ -2411,7 +2454,7 @@ async fn test_transaction_patch_entry() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2423,20 +2466,18 @@ async fn test_transaction_patch_entry() {
         "PATCH in transaction should succeed"
     );
 
-    let patched = read_resource(&client, &base, "Patient", patient_id)
+    let patched = read_resource(&client, base, "Patient", patient_id)
         .await
         .expect("patient should exist");
 
     assert_eq!(patched["name"][0]["given"][0], "After");
-
-    let _ = shutdown_tx.send(());
 }
 
 #[tokio::test]
 async fn test_transaction_get_search_sees_uncommitted_create() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::new();
 
     let bundle = json!({
@@ -2484,7 +2525,7 @@ async fn test_transaction_get_search_sees_uncommitted_create() {
     assert_eq!(search_bundle["type"], "searchset");
     assert_eq!(search_bundle["total"].as_u64().unwrap_or(0), 1);
 
-    let _ = shutdown_tx.send(());
+    stop_server(shutdown, handle).await;
 }
 
 // =============================================================================
@@ -2495,7 +2536,7 @@ async fn test_transaction_get_search_sees_uncommitted_create() {
 async fn test_large_transaction_performance() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::new();
 
     // Create a transaction with many entries
@@ -2601,17 +2642,13 @@ async fn test_large_transaction_performance() {
         );
     }
 
-    let _ = shutdown_tx.send(());
+    stop_server(shutdown, handle).await;
 }
 
 /// A transaction Bundle with an invalid POST entry must be rejected with 422 +
 /// OperationOutcome (same as a single POST create), and — being atomic — must NOT
 /// commit the valid sibling. A Patient without `name` fails validation.
-#[tokio::test]
-async fn test_transaction_invalid_resource_returns_422_and_rolls_back() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_transaction_invalid_resource_returns_422_and_rolls_back(base: &str) {
     let client = reqwest::Client::new();
 
     let bundle = json!({
@@ -2633,7 +2670,7 @@ async fn test_transaction_invalid_resource_returns_422_and_rolls_back() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2664,17 +2701,11 @@ async fn test_transaction_invalid_resource_returns_422_and_rolls_back() {
         0,
         "transaction must roll back; the valid sibling must not persist"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
 /// A batch Bundle is non-atomic: an invalid POST entry returns a per-entry 422
 /// OperationOutcome while valid siblings still persist.
-#[tokio::test]
-async fn test_batch_invalid_resource_per_entry_422_siblings_persist() {
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+async fn test_batch_invalid_resource_per_entry_422_siblings_persist(base: &str) {
     let client = reqwest::Client::new();
 
     let bundle = json!({
@@ -2694,7 +2725,7 @@ async fn test_batch_invalid_resource_per_entry_422_siblings_persist() {
     });
 
     let resp = client
-        .post(&base)
+        .post(base)
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2733,8 +2764,6 @@ async fn test_batch_invalid_resource_per_entry_422_siblings_persist() {
         sb["total"].as_u64().unwrap_or(0) > 0,
         "valid batch sibling must persist"
     );
-
-    let _ = shutdown_tx.send(());
 }
 
 #[tokio::test]
@@ -2743,7 +2772,7 @@ async fn transaction_search_counts_and_includes_observe_own_writes_with_one_conn
     let (_container, postgres_url) = start_postgres().await;
     let mut config = create_config(&postgres_url);
     config.storage.postgres.as_mut().unwrap().pool_size = 1;
-    let (base, shutdown, _server) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -2794,15 +2823,23 @@ async fn transaction_search_counts_and_includes_observe_own_writes_with_one_conn
         let stored: Value = response.json().await.unwrap();
         assert_eq!(stored["total"], usize::from(!rollback), "{stored}");
     }
-    let _ = shutdown.send(());
+    stop_server(shutdown, handle).await;
 }
 
 #[tokio::test]
-async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back_ambiguity() {
-    use reqwest::StatusCode;
+async fn transaction_conditional_references_and_writes_across_phases() {
     let (_container, postgres_url) = start_postgres().await;
     let config = create_config(&postgres_url);
-    let (base, shutdown, _server) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
+    transaction_conditional_references_resolve_proposed_graph_and_roll_back_ambiguity(&base).await;
+    transaction_conditional_writes_match_completed_phases_and_patch(&base).await;
+    stop_server(shutdown, handle).await;
+}
+
+async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back_ambiguity(
+    base: &str,
+) {
+    use reqwest::StatusCode;
     let client = reqwest::Client::new();
     let observation = |criterion: &str| {
         json!({"resourceType":"Observation","status":"final",
@@ -2821,7 +2858,7 @@ async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back
         if reverse {
             entries.reverse();
         }
-        let (status, body) = send_bundle(&client, &base, "transaction", json!(entries)).await;
+        let (status, body) = send_bundle(&client, base, "transaction", json!(entries)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let patient_index = usize::from(reverse);
         let observation_index = usize::from(!reverse);
@@ -2831,13 +2868,13 @@ async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back
         let obs_id = body["entry"][observation_index]["resource"]["id"]
             .as_str()
             .unwrap();
-        let saved = read_resource(&client, &base, "Observation", obs_id)
+        let saved = read_resource(&client, base, "Observation", obs_id)
             .await
             .unwrap();
         assert_eq!(saved["subject"]["reference"], format!("Patient/{id}"));
     }
     // A reference predicate may depend on another conditional reference.
-    let (status, body) = send_bundle(&client, &base, "transaction", json!([
+    let (status, body) = send_bundle(&client, base, "transaction", json!([
         {"request":{"method":"POST","url":"DiagnosticReport"},
          "resource":{"resourceType":"DiagnosticReport","status":"final","code":{"text":"dependency"},
           "result":[{"reference":"Observation?subject:Patient.identifier=urn:graph|dependency&code=graph-code"}]}},
@@ -2860,7 +2897,7 @@ async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back
         .json(&json!({"resourceType":"Patient","identifier":[{"system":"urn:graph","value":"replace-old"}]}))
         .send().await.unwrap().json().await.unwrap();
     let id = old["id"].as_str().unwrap();
-    let (status, body) = send_bundle(&client,&base,"transaction",json!([
+    let (status, body) = send_bundle(&client,base,"transaction",json!([
         {"request":{"method":"PUT","url":format!("Patient/{id}")},
          "resource":{"resourceType":"Patient","id":id,"identifier":[{"system":"urn:graph","value":"replace-new"}]}},
         {"request":{"method":"POST","url":"Observation"},
@@ -2871,7 +2908,7 @@ async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back
         body["entry"][1]["resource"]["subject"]["reference"],
         format!("Patient/{id}")
     );
-    let before = read_resource(&client, &base, "Patient", id).await.unwrap();
+    let before = read_resource(&client, base, "Patient", id).await.unwrap();
     for entries in [
         json!([
             {"request":{"method":"DELETE","url":format!("Patient/{id}")}},
@@ -2882,13 +2919,13 @@ async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back
             {"request":{"method":"POST","url":"Observation"},"resource":observation("Patient?identifier=urn:graph|replace-new")}
         ]),
     ] {
-        let (status, body) = send_bundle(&client, &base, "transaction", entries).await;
+        let (status, body) = send_bundle(&client, base, "transaction", entries).await;
         assert!(
             status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::PRECONDITION_FAILED,
             "{status} {body}"
         );
         assert_eq!(
-            read_resource(&client, &base, "Patient", id).await.unwrap(),
+            read_resource(&client, base, "Patient", id).await.unwrap(),
             before
         );
         let history: Value = client
@@ -2911,23 +2948,18 @@ async fn transaction_conditional_references_resolve_proposed_graph_and_roll_back
         assert_eq!(search["entry"].as_array().unwrap().len(), 1, "{search}");
     }
     // A matched conditional POST ignores its incoming references, too.
-    let (status, body) = send_bundle(&client,&base,"transaction",json!([{
+    let (status, body) = send_bundle(&client,base,"transaction",json!([{
         "request":{"method":"POST","url":"Patient","ifNoneExist":"identifier=urn:graph|replace-new"},
         "resource":{"resourceType":"Patient","managingOrganization":{"reference":"Organization?identifier=missing"},
         "generalPractitioner":[{"reference":"urn:uuid:ignored-unresolved"}]}
     }])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["entry"][0]["resource"], before);
-    let _ = shutdown.send(());
 }
 
-#[tokio::test]
-async fn transaction_conditional_writes_match_completed_phases_and_patch() {
+async fn transaction_conditional_writes_match_completed_phases_and_patch(base: &str) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use reqwest::StatusCode;
-    let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
-    let (base, shutdown, _server) = start_server(&config).await;
     let client = reqwest::Client::new();
     for reverse in [false, true] {
         let marker = format!("phase-{reverse}");
@@ -2943,7 +2975,7 @@ async fn transaction_conditional_writes_match_completed_phases_and_patch() {
         if reverse {
             entries.reverse();
         }
-        let (status, body) = send_bundle(&client, &base, "transaction", json!(entries)).await;
+        let (status, body) = send_bundle(&client, base, "transaction", json!(entries)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let created = &body["entry"][usize::from(reverse)];
         assert_eq!(created["response"]["status"], "201 Created", "{body}");
@@ -2951,7 +2983,7 @@ async fn transaction_conditional_writes_match_completed_phases_and_patch() {
         assert_ne!(id, old_id);
         assert_eq!(created["resource"]["active"], false);
         assert!(
-            read_resource(&client, &base, "Patient", old_id)
+            read_resource(&client, base, "Patient", old_id)
                 .await
                 .is_none()
         );
@@ -2973,7 +3005,7 @@ async fn transaction_conditional_writes_match_completed_phases_and_patch() {
             if reverse {
                 entries.reverse();
             }
-            let (status, body) = send_bundle(&client, &base, "transaction", json!(entries)).await;
+            let (status, body) = send_bundle(&client, base, "transaction", json!(entries)).await;
             assert_eq!(status, StatusCode::OK, "{method}: {body}");
             let updated = &body["entry"][usize::from(reverse)];
             assert_eq!(updated["response"]["status"], "200 OK", "{body}");
@@ -2985,7 +3017,6 @@ async fn transaction_conditional_writes_match_completed_phases_and_patch() {
             }
         }
     }
-    let _ = shutdown.send(());
 }
 
 #[tokio::test]
@@ -2996,7 +3027,7 @@ async fn transaction_reference_dependencies_exceed_eight_rounds_and_bind_cycles(
     // Exact budgets: the unique 2x2 graph requires checking all four assignments.
     config.server.max_conditional_reference_candidates = 2;
     config.server.max_conditional_reference_assignments = 4;
-    let (base, shutdown_tx, _handle) = start_server(&config).await;
+    let (base, shutdown, handle) = start_server(&config).await;
     let client = reqwest::Client::new();
     let mut entries = Vec::new();
     for i in 0..12 {
@@ -3218,7 +3249,7 @@ async fn transaction_reference_dependencies_exceed_eight_rounds_and_bind_cycles(
             resource["meta"]["lastUpdated"]
         );
     }
-    let _ = shutdown_tx.send(());
+    stop_server(shutdown, handle).await;
 }
 
 #[tokio::test]
@@ -3280,10 +3311,6 @@ async fn transaction_reference_graph_limits_reject_without_rows_or_history() {
             .await
             .unwrap();
         assert_eq!(history["total"], 0, "{limit}: {history}");
-        let _ = shutdown.send(());
-        tokio::time::timeout(std::time::Duration::from_secs(10), handle)
-            .await
-            .unwrap()
-            .unwrap();
+        stop_server(shutdown, handle).await;
     }
 }

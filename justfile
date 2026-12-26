@@ -24,8 +24,43 @@ run:
     OTEL_EXPORTER_OTLP_ENDPOINT={{OTEL_EXPORTER_OTLP_ENDPOINT}} \
     cargo run --bin octofhir-server
 
-# Developer mode: auto-rebuild and run on changes (requires cargo-watch)
+# Keep the API build, watch, check and test commands on the same Cargo profile.
+api_flags := "--locked --profile dev-fast -p octofhir-server --no-default-features --features mimalloc"
+
+# Start the API without a frontend build. Use just ui-dev in a second terminal.
+api:
+    OCTOFHIR_CONFIG={{CONFIG}} OCTOFHIR_EMBED_GIT_INFO=0 cargo run {{api_flags}} --bin octofhir-server
+
+# Watch backend sources and manifests only (requires cargo-watch).
 dev:
+    OCTOFHIR_CONFIG={{CONFIG}} OCTOFHIR_EMBED_GIT_INFO=0 cargo watch -w crates -w Cargo.toml -w Cargo.lock -x 'run {{api_flags}} --bin octofhir-server'
+
+# Type-check the API without linking the binary or building integration tests.
+check-api target="--bin octofhir-server":
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo check {{api_flags}} {{target}}
+
+# Check server library changes on save. Run check-api for main.rs as well.
+watch-api:
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo watch -w crates -w Cargo.toml -w Cargo.lock -x 'check {{api_flags}} --lib'
+
+# Check a workspace library in isolation with its default features.
+check-crate package *args:
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo check --locked --profile dev-fast --lib -p {{quote(package)}} {{args}}
+
+# Run only this library's unit tests, without linking the server.
+test-crate package *args:
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo test --locked --profile dev-fast --lib -p {{quote(package)}} {{args}}
+
+# Run server unit tests, optionally filtered by name.
+test-api filter="":
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo test {{api_flags}} --lib {{quote(filter)}}
+
+# Run one server integration suite, optionally filtered by test name.
+test-suite suite filter="":
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo test {{api_flags}} --test {{quote(suite)}} {{quote(filter)}}
+
+# Watch the server with the previously built console embedded.
+dev-bundled:
     OCTOFHIR_CONFIG={{CONFIG}} \
     RUST_LOG={{RUST_LOG}} \
     OTEL_EXPORTER_OTLP_ENDPOINT={{OTEL_EXPORTER_OTLP_ENDPOINT}} \

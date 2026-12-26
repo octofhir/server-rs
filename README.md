@@ -89,12 +89,12 @@ docker pull ghcr.io/octofhir/octofhir-server:latest
 The [deployment guide](https://octofhir.github.io/server-rs/deployment/) has a ready
 `docker-compose.yml` with PostgreSQL.
 
-**From source.** Requires Docker (for PostgreSQL) and Rust 1.98+.
+**From source.** Use Docker for PostgreSQL, Rust 1.98+ and just. Building the embedded console also requires Node.js and pnpm.
 
 ```bash
 git clone https://github.com/octofhir/server-rs.git && cd server-rs
 docker compose up -d          # PostgreSQL on :5450
-cargo run                     # FHIR API on http://localhost:8888/fhir
+just run                      # Build and serve the API and console
 ```
 
 Open the console at <http://localhost:8888/ui> and sign in as `admin` / `admin123`.
@@ -111,11 +111,28 @@ key with `OCTOFHIR__SECTION__KEY` environment variables.
 ## Development
 
 ```bash
-cargo watch -x run            # server with auto-reload
-cargo test                    # tests
-cargo clippy                  # lint
-cd ui && pnpm install && pnpm dev   # console with hot reload on http://localhost:4000/ui/
+just api                       # Start the API without a console build
+just dev                       # Same API with cargo-watch reloads
+just check-api                 # Check only the server binary and its dependencies
+just check-api --lib           # Check handlers without the binary target
+just watch-api                 # Check the server library on save, excluding main.rs
+just check-crate octofhir-core --features events # Check a library in isolation
+just test-crate octofhir-search # Unit tests with the library's default features
+just test-api                  # Server library tests
+just test-api validation_skip  # Filter library tests by name
+just test-suite json_acceptance # One integration binary (requires Docker)
+just test                      # Full workspace with all features
 ```
+
+The API commands use the incremental `dev-fast` profile, omit debug symbols,
+use lighter dependency optimization and keep mimalloc. They work without `ui/dist`.
+Use `just ui-install` once and `just ui-dev` in another terminal to open the
+console at <http://localhost:4000/ui/> with the API on port 8888.
+
+Use `just dev-bundled` to watch the server with an existing UI build and
+normal debug symbols. Default builds include the `embed-ui` feature and need
+`ui/dist`. For performance measurements use a release build. The fast profile
+trades runtime speed for shorter builds.
 
 The console's components live in [`packages/ui-kit`](packages/ui-kit) (Storybook:
 `pnpm -C packages/ui-kit storybook`).

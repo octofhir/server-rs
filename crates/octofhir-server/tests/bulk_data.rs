@@ -21,6 +21,10 @@ const ASYNC: &str = "respond-async";
 const EVENT_STATUS: &str = "http://hl7.org/fhir/event-status";
 const SUBMITTER: (&str, &str) = ("urn:test:submitters", "provider-a");
 
+// Each test owns a separate database, but the canonical manager is process-global.
+// Hold this lock until the server and its database have been dropped.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct ServerHandle(tokio::task::JoinHandle<()>);
 
 impl Drop for ServerHandle {
@@ -89,6 +93,12 @@ async fn start_server(
         .expect("bind");
     let addr = listener.local_addr().unwrap();
     config.server.base_url = Some(format!("http://{addr}"));
+    // build_app initializes the registry only for the first server in the process.
+    if octofhir_server::canonical::get_manager().is_some() {
+        octofhir_server::canonical::rebuild_from_config_async(&config)
+            .await
+            .expect("rebuild canonical registry for fixture database");
+    }
     let app = build_app(&config, config_manager).await.expect("build app");
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1097,6 +1107,7 @@ async fn postgres_url() -> (testcontainers::ContainerAsync<Postgres>, String) {
 
 #[tokio::test]
 async fn stu3_server_exports_and_accepts_submissions() {
+    let _serial = SERIAL.lock().await;
     let (_postgres, url) = postgres_url().await;
     let exports = tempfile::tempdir().unwrap();
     let (fhir, _server) = start_server(
@@ -1116,6 +1127,7 @@ async fn stu3_server_exports_and_accepts_submissions() {
 
 #[tokio::test]
 async fn stu4_server_follows_the_ballot() {
+    let _serial = SERIAL.lock().await;
     let (_postgres, url) = postgres_url().await;
     let exports = tempfile::tempdir().unwrap();
     let (fhir, _server) = start_server(
@@ -1132,6 +1144,7 @@ async fn stu4_server_follows_the_ballot() {
 
 #[tokio::test]
 async fn parallel_s3_export_overlaps_types_and_preserves_manifest_order() {
+    let _serial = SERIAL.lock().await;
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let uploads = gate.clone();

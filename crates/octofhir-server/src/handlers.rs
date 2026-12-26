@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::IntoResponse,
 };
-use include_dir::{Dir, include_dir};
+use include_dir::Dir;
 use mime_guess::MimeGuess;
 use octofhir_api::ApiError;
 use octofhir_core::ResourceType;
@@ -4845,7 +4845,10 @@ pub(crate) fn map_storage_error(e: StorageError) -> ApiError {
 }
 
 // ---- Embedded UI handlers ----
-static UI_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/../../ui/dist");
+#[cfg(feature = "embed-ui")]
+static UI_DIR: Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../ui/dist");
+#[cfg(not(feature = "embed-ui"))]
+static UI_DIR: Dir = Dir::new("", &[]);
 
 fn ui_index_response() -> Response {
     if let Some(index) = UI_DIR.get_file("index.html") {
@@ -10593,6 +10596,39 @@ async fn reconcile_app_operations(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn validation_skip_requires_opt_in_and_an_explicit_true_header() {
+        use crate::config::ValidationSettings;
+        let default = ValidationSettings::default();
+        assert!(!default.allow_skip_validation);
+        assert_eq!(json!(default)["allow_skip_validation"], false);
+        let disabled: ValidationSettings = serde_json::from_value(json!({})).unwrap();
+        assert!(!disabled.allow_skip_validation);
+        let enabled: ValidationSettings =
+            serde_json::from_value(json!({"allow_skip_validation": true})).unwrap();
+        assert!(enabled.allow_skip_validation);
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("false"), false),
+            (Some("1"), false),
+            (Some("true"), true),
+            (Some("True"), true),
+            (Some("TRUE"), true),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(raw) = value {
+                headers.insert("x-skip-validation", raw.parse().unwrap());
+            }
+            assert!(!should_skip_validation(&headers, &disabled), "{value:?}");
+            assert_eq!(
+                should_skip_validation(&headers, &enabled),
+                expected,
+                "{value:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_failed_poll_says_it_can_be_tried_again() {
