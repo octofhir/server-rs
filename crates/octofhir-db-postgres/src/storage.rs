@@ -377,10 +377,18 @@ impl FhirStorage for PostgresStorage {
     }
 
     async fn begin_transaction(&self) -> Result<Box<dyn Transaction>, StorageError> {
-        // Begin a new PostgreSQL transaction
-        let sqlx_tx = self.pool.begin().await.map_err(|e| {
-            StorageError::transaction_error(format!("Failed to begin transaction: {}", e))
-        })?;
+        // Mirror PgPool::begin while separating pool checkout from the BEGIN
+        // round trip. The outer begin_transaction histogram includes both.
+        let connection = octofhir_storage::metered::timed("tx_acquire", "*", self.pool.acquire())
+            .await
+            .map_err(|e| {
+                StorageError::transaction_error(format!("Failed to begin transaction: {e}"))
+            })?;
+        let sqlx_tx = sqlx_postgres::PgTransaction::begin(connection, None)
+            .await
+            .map_err(|e| {
+                StorageError::transaction_error(format!("Failed to begin transaction: {}", e))
+            })?;
 
         // Hand the transaction the same search-parameter registry the pooled
         // path uses. Without it `execute_search_with_tx` falls back to an empty

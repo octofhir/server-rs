@@ -1359,22 +1359,25 @@ pub async fn vread_raw(
 // Transaction-aware CRUD operations
 // ============================================================================
 
-/// Creates a new resource within a transaction.
-///
-/// This variant uses an existing transaction instead of the pool,
-/// allowing multiple operations to be grouped atomically.
-/// Uses SQL `jsonb_set` to inject id/meta without cloning the resource in Rust.
-///
-/// When `txid` is `Some(t)`, the provided transaction id is reused (no new
-/// `_transaction` row is created). This is the hot path for Bundle imports —
-/// one txid is allocated once for the whole bundle and shared across all
-/// resource inserts. When `txid` is `None`, a new `_transaction` row is
-/// allocated via CTE.
+/// Insert with a reserved version or allocate a standalone version for this row.
 pub async fn create_with_tx(
     tx: &mut PgTransaction<'_>,
     resource: &Value,
     txid: Option<i64>,
 ) -> Result<StoredResource, StorageError> {
+    insert_transaction_row(tx, resource, txid, false)
+        .await
+        .map(|(stored, _)| stored)
+}
+
+/// A first write can allocate the shared version in the INSERT itself. The
+/// transaction-local setting also supplies the version to later DELETE triggers.
+pub(crate) async fn insert_transaction_row(
+    tx: &mut PgTransaction<'_>,
+    resource: &Value,
+    txid: Option<i64>,
+    share_version: bool,
+) -> Result<(StoredResource, i64), StorageError> {
     let resource_type = resource["resourceType"]
         .as_str()
         .ok_or_else(|| StorageError::invalid_resource("Missing or invalid resourceType field"))?;
@@ -1387,71 +1390,67 @@ pub async fn create_with_tx(
         .unwrap_or_else(|| Uuid::now_v7().to_string());
 
     let table = SchemaManager::table_name(resource_type);
-    let sql = if let Some(t) = txid {
-        // A version reserved before this statement could trail a revision
-        // another writer retained in the meantime (delete + resurrect); the
-        // anti-join on the history key refuses such an out-of-order insert.
-        let guard = if SchemaManager::skips_history(&table) {
-            String::new()
-        } else {
-            format!(
-                r#"WHERE NOT EXISTS (SELECT 1 FROM "{table}_history" h WHERE h.id = $1 AND h.txid >= {t}::bigint)"#
-            )
-        };
-        format!(
-            r#"WITH stamp AS (SELECT octofhir_resource_timestamp() AS at)
-               INSERT INTO "{table}" (id, txid, created_at, updated_at, resource, status, ucum)
-               SELECT $1, {t}::bigint, stamp.at, stamp.at,
-                   $2::jsonb || jsonb_build_object('id', $1::text, 'meta', COALESCE($2::jsonb -> 'meta', '{{}}'::jsonb) || jsonb_build_object('versionId', '{t}', 'lastUpdated', to_char(stamp.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))),
-                   'created', $3::jsonb
-               FROM stamp
-               {guard}
-               RETURNING id, txid, created_at, updated_at, resource"#
-        )
+    // Keep the query text stable across revisions so SQLx can reuse it.
+    // COALESCE only advances the sequence when no version was reserved.
+    let allocate = if share_version {
+        "set_config('octofhir.write_version', nextval('_transaction_txid_seq')::text, true)::bigint"
     } else {
+        "nextval('_transaction_txid_seq')"
+    };
+    let guard = if (!share_version && txid.is_none()) || SchemaManager::skips_history(&table) {
+        String::new()
+    } else {
+        // A reserved version can trail a revision retained by another writer.
         format!(
-            r#"WITH new_tx AS (
-                   SELECT nextval('_transaction_txid_seq') AS txid
-               ), stamp AS (SELECT octofhir_resource_timestamp() AS at)
-               INSERT INTO "{table}" (id, txid, created_at, updated_at, resource, status, ucum)
-               SELECT $1, new_tx.txid, stamp.at, stamp.at,
-                   $2::jsonb || jsonb_build_object('id', $1::text, 'meta', COALESCE($2::jsonb -> 'meta', '{{}}'::jsonb) || jsonb_build_object('versionId', new_tx.txid::text, 'lastUpdated', to_char(stamp.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))),
-                   'created', $3::jsonb
-               FROM new_tx, stamp
-               RETURNING id, txid, created_at, updated_at, resource"#
+            r#"WHERE NOT EXISTS (SELECT 1 FROM "{table}_history" h WHERE h.id = $1 AND h.txid >= new_tx.txid)"#
         )
     };
+    let sql = format!(
+        r#"WITH new_tx AS MATERIALIZED (
+               SELECT COALESCE($4::bigint, {allocate}) AS txid
+           ), stamp AS (SELECT octofhir_resource_timestamp() AS at)
+           INSERT INTO "{table}" (id, txid, created_at, updated_at, resource, status, ucum)
+           SELECT $1, new_tx.txid, stamp.at, stamp.at,
+               $2::jsonb || jsonb_build_object('id', $1::text, 'meta', COALESCE($2::jsonb -> 'meta', '{{}}'::jsonb) || jsonb_build_object('versionId', new_tx.txid::text, 'lastUpdated', to_char(stamp.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))),
+               'created', $3::jsonb
+           FROM new_tx, stamp
+           {guard}
+           RETURNING id, txid, created_at, updated_at, resource"#
+    );
 
-    let row: (String, i64, DateTime<Utc>, DateTime<Utc>, Value) =
-        query_as(AssertSqlSafe(sql.to_string()))
-            .bind(&id)
-            .bind(resource)
-            .bind(canonical_quantities(resource))
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|e| {
-                if e.to_string().contains("duplicate key") {
-                    StorageError::already_exists(resource_type, &id)
-                } else {
-                    mutation_error(e, "Failed to create resource")
-                }
-            })?
-            .ok_or_else(|| StorageError::WriteConflict {
-                message: "Resource changed after transaction planning; retry the request".into(),
-            })?;
+    let row: (String, i64, DateTime<Utc>, DateTime<Utc>, Value) = query_as(AssertSqlSafe(sql))
+        .bind(&id)
+        .bind(resource)
+        .bind(canonical_quantities(resource))
+        .bind(txid)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("duplicate key") {
+                StorageError::already_exists(resource_type, &id)
+            } else {
+                mutation_error(e, "Failed to create resource")
+            }
+        })?
+        .ok_or_else(|| StorageError::WriteConflict {
+            message: "Resource changed after transaction planning; retry the request".into(),
+        })?;
 
     let resource = row.4;
     let created_at_time = chrono_to_time(row.2);
     let updated_at_time = chrono_to_time(row.3);
 
-    Ok(StoredResource {
-        id,
-        version_id: row.1.to_string(),
-        resource_type: resource_type.to_string(),
-        resource,
-        last_updated: updated_at_time,
-        created_at: created_at_time,
-    })
+    Ok((
+        StoredResource {
+            id,
+            version_id: row.1.to_string(),
+            resource_type: resource_type.to_string(),
+            resource,
+            last_updated: updated_at_time,
+            created_at: created_at_time,
+        },
+        row.1,
+    ))
 }
 
 /// Bulk-creates many resources of the same type within a transaction.

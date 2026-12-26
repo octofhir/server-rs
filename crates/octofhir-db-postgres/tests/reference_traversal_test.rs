@@ -2729,6 +2729,33 @@ async fn ordinary_transaction_cannot_reorder_retained_revisions() {
     let (_container, pool, registry) = setup().await;
     let storage = PostgresStorage::from_pool(pool.clone());
     storage.search_registry_slot().set(registry).unwrap();
+    // A first INSERT allocates the revision for subsequent rows and for the
+    // history trigger on DELETE, even without explicit metadata reservation.
+    storage
+        .create(&json!({"resourceType":"Patient","id":"before-delete"}))
+        .await
+        .unwrap();
+    let mut tx = storage.begin_transaction().await.unwrap();
+    let first = tx
+        .create(&json!({"resourceType":"Patient","id":"first-insert"}))
+        .await
+        .unwrap();
+    let second = tx
+        .create(&json!({"resourceType":"Patient","id":"next-insert"}))
+        .await
+        .unwrap();
+    tx.delete("Patient", "before-delete").await.unwrap();
+    tx.commit().await.unwrap();
+    let deleted: i64 = query_scalar(
+        "SELECT txid FROM patient_history WHERE id='before-delete' AND status='deleted'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(first.version_id, second.version_id);
+    assert_eq!(first.version_id, deleted.to_string());
+    assert_eq!(second.resource["meta"]["versionId"], first.version_id);
+
     let writer_pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(pool.connect_options().as_ref().clone())

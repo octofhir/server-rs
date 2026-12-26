@@ -35,10 +35,8 @@ pub struct PostgresTransaction {
     tx: Mutex<Option<Box<PgTransaction<'static>>>>,
     /// Registry used to keep search indexes in sync inside the same transaction.
     search_registry: Option<Arc<SearchParameterRegistry>>,
-    /// Lazily allocated `_transaction` row id reused across all writes inside
-    /// this transaction. Allocated on the first create/update/delete call —
-    /// subsequent writes reuse it instead of inserting a new `_transaction`
-    /// row per operation.
+    /// Shared resource revision, allocated on the first mutation or reserved
+    /// during planning. DELETE triggers read it from octofhir.write_version.
     txid: Mutex<Option<i64>>,
 }
 
@@ -56,8 +54,7 @@ impl PostgresTransaction {
     }
 }
 
-/// Allocates a `_transaction` row inside the given sqlx transaction if no
-/// `txid` has been cached yet, and returns the cached/allocated value.
+/// Reuse the current revision or allocate one before a mutation.
 async fn ensure_txid(
     txid_slot: &mut Option<i64>,
     tx: &mut PgTransaction<'_>,
@@ -254,9 +251,9 @@ impl Transaction for PostgresTransaction {
             )
         })?;
         let mut txid_guard = self.txid.lock().await;
-        let txid = ensure_txid(&mut txid_guard, tx).await?;
-        drop(txid_guard);
-        let result = queries::crud::create_with_tx(tx, resource, Some(txid)).await?;
+        let (result, version) =
+            queries::crud::insert_transaction_row(tx, resource, *txid_guard, true).await?;
+        *txid_guard = Some(version);
         Ok(result)
     }
 
