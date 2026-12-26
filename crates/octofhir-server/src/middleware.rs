@@ -1615,8 +1615,7 @@ pub async fn audit_middleware(
     next: Next,
 ) -> Response {
     use crate::audit::{
-        AuditSource, action_from_request, actor_from_auth_context, outcome_from_status,
-        parse_fhir_path,
+        AuditSource, actor_from_auth_context, classify_request, outcome_from_status,
     };
 
     // Skip the middleware entirely when audit is globally disabled.
@@ -1624,18 +1623,17 @@ pub async fn audit_middleware(
         return next.run(req).await;
     }
 
-    // Check auditability first with borrowed &str to avoid allocations
-    // for non-auditable requests (healthz, UI, API, static assets)
-    let method = req.method().clone();
-    let audit_action = action_from_request(&method, req.uri().path());
-
-    if audit_action.is_none() {
-        // Fast exit: no allocations for non-auditable requests
+    // Reject disabled interactions before copying headers or retaining auth state.
+    let uri = req.uri().clone();
+    let Some((action, target)) = classify_request(req.method(), uri.path()) else {
+        return next.run(req).await;
+    };
+    if !state
+        .audit_service
+        .should_log(&action, target.resource_type)
+    {
         return next.run(req).await;
     }
-
-    // Only allocate for auditable requests
-    let path = req.uri().path().to_string();
 
     // Extract only needed headers for audit (avoid cloning entire HeaderMap ~500-1000 bytes)
     let ip_address: Option<std::net::IpAddr> = req
@@ -1663,109 +1661,92 @@ pub async fn audit_middleware(
     // Call the next handler
     let response = next.run(req).await;
 
-    // Log audit event (we already returned early if not auditable)
-    if let Some(action) = audit_action {
-        let status = response.status();
-        let outcome = outcome_from_status(status);
-        let (resource_type, resource_id) = parse_fhir_path(&path);
+    let status = response.status();
+    let outcome = outcome_from_status(status);
+    let is_auth_action = matches!(
+        action,
+        crate::audit::AuditAction::UserLogin
+            | crate::audit::AuditAction::UserLogout
+            | crate::audit::AuditAction::UserLoginFailed
+            | crate::audit::AuditAction::ClientAuth
+    );
 
-        // Check if this is an auth action
-        let is_auth_action = matches!(
-            action,
-            crate::audit::AuditAction::UserLogin
-                | crate::audit::AuditAction::UserLogout
-                | crate::audit::AuditAction::UserLoginFailed
-                | crate::audit::AuditAction::ClientAuth
-        );
+    let audit_service = state.audit_service.clone();
+    // Build AuditSource from pre-extracted headers (avoids HeaderMap clone)
+    let source = AuditSource {
+        ip_address,
+        user_agent,
+        site: None,
+    };
+    // Deref Arc to get &AuthContext for actor_from_auth_context
+    let actor = auth_context
+        .as_ref()
+        .map(|ctx| actor_from_auth_context(ctx));
+    let session_id = auth_context
+        .as_ref()
+        .and_then(|ctx| ctx.token_claims.sid.clone());
 
-        // Check if we should log this action
-        let should_log = if is_auth_action {
-            state.audit_service.should_log(&action, None)
-        } else if let Some(rt) = resource_type.as_deref() {
-            state.audit_service.should_log(&action, Some(rt))
-        } else {
-            false
-        };
-
-        if should_log {
-            let audit_service = state.audit_service.clone();
-            // Build AuditSource from pre-extracted headers (avoids HeaderMap clone)
-            let source = AuditSource {
-                ip_address,
-                user_agent,
-                site: None,
-            };
-            // Deref Arc to get &AuthContext for actor_from_auth_context
-            let actor = auth_context
-                .as_ref()
-                .map(|ctx| actor_from_auth_context(ctx));
-            let session_id = auth_context
-                .as_ref()
-                .and_then(|ctx| ctx.token_claims.sid.clone());
-
-            if is_auth_action {
-                // Log auth event
-                tokio::spawn(async move {
-                    // Determine auth outcome - 4xx = login failure
-                    let auth_outcome = if status.is_client_error() {
-                        crate::audit::AuditOutcome::MinorFailure
-                    } else {
-                        outcome
-                    };
-                    let action_type = if status.is_client_error()
-                        && matches!(action, crate::audit::AuditAction::UserLogin)
-                    {
-                        crate::audit::AuditAction::UserLoginFailed
-                    } else {
-                        action
-                    };
-
-                    if let Err(e) = audit_service
-                        .log_auth_event(
-                            action_type,
-                            auth_outcome,
-                            None,
-                            actor.as_ref().and_then(|a| match a {
-                                crate::audit::ActorType::User { id, .. } => Some(id.as_str()),
-                                _ => None,
-                            }),
-                            actor.as_ref().and_then(|a| match a {
-                                crate::audit::ActorType::User { name, .. } => {
-                                    name.as_ref().map(|s| s.as_str())
-                                }
-                                _ => None,
-                            }),
-                            actor.as_ref().and_then(|a| match a {
-                                crate::audit::ActorType::Client { id, .. } => Some(id.as_str()),
-                                _ => None,
-                            }),
-                            &source,
-                            request_id.as_deref(),
-                            session_id.as_deref(),
-                        )
-                        .await
-                    {
-                        tracing::debug!(
-                            error = %e,
-                            "Failed to log auth audit event"
-                        );
-                    }
-                });
+    if is_auth_action {
+        // Log auth event
+        tokio::spawn(async move {
+            // Determine auth outcome - 4xx = login failure
+            let auth_outcome = if status.is_client_error() {
+                crate::audit::AuditOutcome::MinorFailure
             } else {
-                let event = crate::audit::AuditService::fhir_event(
-                    action,
-                    outcome,
-                    resource_type.as_deref().unwrap_or_default(),
-                    resource_id.as_deref(),
+                outcome
+            };
+            let action_type = if status.is_client_error()
+                && matches!(action, crate::audit::AuditAction::UserLogin)
+            {
+                crate::audit::AuditAction::UserLoginFailed
+            } else {
+                action
+            };
+
+            if let Err(e) = audit_service
+                .log_auth_event(
+                    action_type,
+                    auth_outcome,
                     None,
-                    actor.as_ref(),
+                    actor.as_ref().and_then(|a| match a {
+                        crate::audit::ActorType::User { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    }),
+                    actor.as_ref().and_then(|a| match a {
+                        crate::audit::ActorType::User { name, .. } => {
+                            name.as_ref().map(|s| s.as_str())
+                        }
+                        _ => None,
+                    }),
+                    actor.as_ref().and_then(|a| match a {
+                        crate::audit::ActorType::Client { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    }),
                     &source,
                     request_id.as_deref(),
                     session_id.as_deref(),
+                )
+                .await
+            {
+                tracing::debug!(
+                    error = %e,
+                    "Failed to log auth audit event"
                 );
-                audit_service.enqueue(event.build()).await;
             }
-        }
+        });
+    } else {
+        let event = crate::audit::AuditService::fhir_event(
+            action,
+            outcome,
+            target.resource_type,
+            target.resource_id,
+            target.operation,
+            actor.as_ref(),
+            &source,
+            request_id.as_deref(),
+            session_id.as_deref(),
+        );
+        audit_service.enqueue(event.build()).await;
     }
 
     response

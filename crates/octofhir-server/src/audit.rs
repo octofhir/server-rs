@@ -35,6 +35,8 @@ pub enum AuditAction {
     ResourceUpdate,
     ResourceDelete,
     ResourceSearch,
+    FhirOperation,
+    BundleSubmit,
 
     // Policy evaluation
     PolicyEvaluate,
@@ -78,6 +80,8 @@ impl AuditAction {
             AuditAction::ResourceUpdate => "resource.update",
             AuditAction::ResourceDelete => "resource.delete",
             AuditAction::ResourceSearch => "resource.search",
+            AuditAction::FhirOperation => "fhir.operation",
+            AuditAction::BundleSubmit => "bundle.submit",
             AuditAction::PolicyEvaluate => "policy.evaluate",
             AuditAction::ClientAuth => "client.auth",
             AuditAction::ClientCreate => "client.create",
@@ -100,6 +104,8 @@ impl AuditAction {
             AuditAction::ResourceUpdate => "Resource Updated",
             AuditAction::ResourceDelete => "Resource Deleted",
             AuditAction::ResourceSearch => "Resource Search",
+            AuditAction::FhirOperation => "FHIR Operation",
+            AuditAction::BundleSubmit => "Bundle Submission",
             AuditAction::PolicyEvaluate => "Policy Evaluated",
             AuditAction::ClientAuth => "Client Authentication",
             AuditAction::ClientCreate => "Client Created",
@@ -564,7 +570,9 @@ impl AuditService {
             // Write operations (create, update, delete)
             AuditAction::ResourceCreate
             | AuditAction::ResourceUpdate
-            | AuditAction::ResourceDelete => self.config.log_fhir_operations,
+            | AuditAction::ResourceDelete
+            | AuditAction::FhirOperation
+            | AuditAction::BundleSubmit => self.config.log_fhir_operations,
 
             // Admin operations - always log if enabled
             AuditAction::ClientCreate
@@ -699,7 +707,7 @@ impl AuditService {
         self.log(Self::fhir_event(
             action,
             outcome,
-            resource_type,
+            Some(resource_type),
             resource_id,
             query,
             actor,
@@ -713,18 +721,18 @@ impl AuditService {
     pub(crate) fn fhir_event(
         action: AuditAction,
         outcome: AuditOutcome,
-        resource_type: &str,
+        resource_type: Option<&str>,
         resource_id: Option<&str>,
-        query: Option<&str>,
+        description: Option<&str>,
         actor: Option<&ActorType>,
         source: &AuditSource,
         request_id: Option<&str>,
         session_id: Option<&str>,
     ) -> AuditEventBuilder {
         let mut builder = AuditEventBuilder::new(action).outcome(outcome).entity(
-            Some(resource_type.to_string()),
+            resource_type.map(String::from),
             resource_id.map(String::from),
-            query.map(String::from),
+            description.map(String::from),
         );
 
         if let Some(ip) = source.ip_address {
@@ -872,77 +880,101 @@ pub fn actor_from_auth_context(auth_context: &octofhir_auth::middleware::AuthCon
     }
 }
 
-/// Determine audit action from HTTP method and path
-pub fn action_from_request(method: &axum::http::Method, path: &str) -> Option<AuditAction> {
+/// Borrow route segments only. Query strings can contain patient identifiers
+/// and do not distinguish an instance read from a collection search.
+#[derive(Default)]
+pub(crate) struct AuditTarget<'a> {
+    pub resource_type: Option<&'a str>,
+    pub resource_id: Option<&'a str>,
+    pub operation: Option<&'a str>,
+}
+
+fn route_path(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(path, _)| path)
+}
+
+fn fhir_segments(path: &str) -> Option<impl Iterator<Item = &str>> {
+    let mut segments = route_path(path).strip_prefix('/')?.split('/');
+    (segments.next()? == "fhir").then(|| segments.filter(|part| !part.is_empty()))
+}
+
+pub(crate) fn classify_request<'a>(
+    method: &axum::http::Method,
+    path: &'a str,
+) -> Option<(AuditAction, AuditTarget<'a>)> {
     use axum::http::Method;
 
-    // Check for auth paths first
-    if path.starts_with("/auth/") {
-        return match (method.clone(), path) {
-            (m, "/auth/token") if m == Method::POST => Some(AuditAction::UserLogin),
-            (m, "/auth/logout") if m == Method::POST => Some(AuditAction::UserLogout),
-            _ => None,
-        };
-    }
-
-    // Skip non-FHIR paths
-    if !path.starts_with("/fhir/") && !path.starts_with("/fhir") {
-        return None;
-    }
-
-    // Extract path after /fhir
-    let fhir_path = path.strip_prefix("/fhir").unwrap_or(path);
-
-    // Check for search operations
-    if fhir_path.contains("/_search") || (method == Method::GET && fhir_path.contains('?')) {
-        return Some(AuditAction::ResourceSearch);
-    }
-
-    // Check for history operations
-    if fhir_path.contains("/_history") {
-        return Some(AuditAction::ResourceRead);
-    }
-
-    match *method {
-        Method::POST => {
-            // POST to /{type} is create, POST to /{type}/_search is search
-            if fhir_path.contains("/_search") {
-                Some(AuditAction::ResourceSearch)
-            } else {
-                Some(AuditAction::ResourceCreate)
-            }
+    if *method == Method::POST {
+        match route_path(path) {
+            "/auth/token" => return Some((AuditAction::UserLogin, AuditTarget::default())),
+            "/auth/logout" => return Some((AuditAction::UserLogout, AuditTarget::default())),
+            _ => {}
         }
-        Method::GET => Some(AuditAction::ResourceRead),
-        Method::PUT => Some(AuditAction::ResourceUpdate),
-        Method::PATCH => Some(AuditAction::ResourceUpdate),
-        Method::DELETE => Some(AuditAction::ResourceDelete),
-        _ => None,
+    }
+    let mut parts = fhir_segments(path)?;
+    let first = parts.next();
+    let second = parts.next();
+    let third = parts.next();
+    let fourth = parts.next();
+    let mut target = audit_target(first, second);
+    target.operation = [first, second, third]
+        .into_iter()
+        .flatten()
+        .find(|s| s.starts_with('$'));
+    let action = match *method {
+        Method::GET | Method::POST if target.operation.is_some() => AuditAction::FhirOperation,
+        Method::GET | Method::POST
+            if first == Some("_search")
+                || second == Some("_search")
+                || fourth == Some("_search") =>
+        {
+            AuditAction::ResourceSearch
+        }
+        Method::GET
+            if matches!(first, Some("metadata"))
+                || first.is_some_and(|s| s.starts_with('_'))
+                || second == Some("_history")
+                || third == Some("_history") =>
+        {
+            AuditAction::ResourceRead
+        }
+        Method::GET if second.is_none() || third.is_some() => AuditAction::ResourceSearch,
+        Method::GET => AuditAction::ResourceRead,
+        Method::POST if first.is_none() => AuditAction::BundleSubmit,
+        Method::POST => AuditAction::ResourceCreate,
+        Method::PUT | Method::PATCH => AuditAction::ResourceUpdate,
+        Method::DELETE => AuditAction::ResourceDelete,
+        _ => return None,
+    };
+    Some((action, target))
+}
+
+fn audit_target<'a>(first: Option<&'a str>, second: Option<&'a str>) -> AuditTarget<'a> {
+    let resource_type = first.filter(|s| !s.starts_with(['_', '$']) && *s != "metadata");
+    AuditTarget {
+        resource_type,
+        resource_id: resource_type
+            .and(second)
+            .filter(|s| !s.starts_with(['_', '$'])),
+        operation: None,
     }
 }
 
-/// Extract resource type and ID from FHIR path
-pub fn parse_fhir_path(path: &str) -> (Option<String>, Option<String>) {
-    let fhir_path = path
-        .strip_prefix("/fhir/")
-        .or_else(|| path.strip_prefix("/fhir"));
+/// Determine audit action from HTTP method and path.
+pub fn action_from_request(method: &axum::http::Method, path: &str) -> Option<AuditAction> {
+    classify_request(method, path).map(|(action, _)| action)
+}
 
-    if let Some(p) = fhir_path {
-        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
-        match parts.as_slice() {
-            [resource_type] => (Some(resource_type.to_string()), None),
-            [resource_type, id, ..] => {
-                // Skip special paths like _history, _search
-                if id.starts_with('_') || id.starts_with('$') {
-                    (Some(resource_type.to_string()), None)
-                } else {
-                    (Some(resource_type.to_string()), Some(id.to_string()))
-                }
-            }
-            _ => (None, None),
-        }
-    } else {
-        (None, None)
-    }
+/// Extract the target without treating system operations as resource types.
+pub fn parse_fhir_path(path: &str) -> (Option<String>, Option<String>) {
+    let Some(mut parts) = fhir_segments(path) else {
+        return (None, None);
+    };
+    let target = audit_target(parts.next(), parts.next());
+    (
+        target.resource_type.map(String::from),
+        target.resource_id.map(String::from),
+    )
 }
 
 /// Determine outcome from HTTP status code
@@ -1033,5 +1065,78 @@ mod tests {
         assert_eq!(AuditAction::ResourceUpdate.to_action_code(), "U");
         assert_eq!(AuditAction::ResourceDelete.to_action_code(), "D");
         assert_eq!(AuditAction::UserLogin.to_action_code(), "E");
+    }
+
+    #[test]
+    fn audit_interactions_follow_route_and_method() {
+        use AuditAction::*;
+        use axum::http::Method;
+        for (method, path, expected) in [
+            (Method::GET, "/fhir?_type=Patient", ResourceSearch),
+            (Method::GET, "/fhir/Patient", ResourceSearch),
+            (Method::GET, "/fhir/Patient?name=private", ResourceSearch),
+            (Method::POST, "/fhir/_search", ResourceSearch),
+            (Method::POST, "/fhir/Patient/_search", ResourceSearch),
+            (Method::GET, "/fhir/Patient/1/Observation", ResourceSearch),
+            (
+                Method::POST,
+                "/fhir/Patient/1/Observation/_search",
+                ResourceSearch,
+            ),
+            (Method::GET, "/fhir/Patient/1?_pretty=true", ResourceRead),
+            (Method::GET, "/fhir/Patient/_history", ResourceRead),
+            (Method::GET, "/fhir/Patient/1/_history/2", ResourceRead),
+            (Method::DELETE, "/fhir/Patient/1/_history/2", ResourceDelete),
+            (
+                Method::PUT,
+                "/fhir/Patient?identifier=private",
+                ResourceUpdate,
+            ),
+            (Method::POST, "/fhir/", BundleSubmit),
+            (Method::POST, "/fhir/Bundle", ResourceCreate),
+            (Method::POST, "/fhir/$import", FhirOperation),
+            (Method::GET, "/fhir/Patient/$export", FhirOperation),
+            (Method::POST, "/fhir/Patient/1/$validate", FhirOperation),
+            (Method::POST, "/auth/token", UserLogin),
+        ] {
+            assert_eq!(
+                action_from_request(&method, path),
+                Some(expected),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(action_from_request(&Method::GET, "/fhirmock/Patient"), None);
+    }
+
+    #[test]
+    fn failed_operation_records_scope_without_query() {
+        for (path, operation, reference) in [
+            ("/fhir/$import?token=private", "$import", None),
+            (
+                "/fhir/Patient/1/$validate?profile=private",
+                "$validate",
+                Some("Patient/1"),
+            ),
+        ] {
+            let (action, target) = classify_request(&axum::http::Method::POST, path).unwrap();
+            let event = AuditService::fhir_event(
+                action,
+                AuditOutcome::MinorFailure,
+                target.resource_type,
+                target.resource_id,
+                target.operation,
+                None,
+                &AuditSource::default(),
+                None,
+                None,
+            )
+            .build();
+            assert_eq!(event["action"], "E");
+            assert_eq!(event["subtype"][0]["code"], "fhir.operation");
+            assert_eq!(event["outcome"], "4");
+            assert_eq!(event["entity"][0]["description"], operation);
+            assert_eq!(event["entity"][0]["what"]["reference"].as_str(), reference);
+            assert!(!event.to_string().contains("private"));
+        }
     }
 }

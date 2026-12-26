@@ -410,6 +410,18 @@ log_search_operations = false
 exclude_resource_types = ["AuditEvent"]
 ```
 
+With FHIR auditing enabled, the server records writes, operation calls and bundle submissions. The read and search flags control separate interactions.
+
+| Request | Audit subtype | Additional flag |
+| --- | --- | --- |
+| `GET /fhir/Patient/123?_pretty=true` or instance history | `resource.read` | `log_read_operations` |
+| `GET /fhir/Patient`, system search, compartment search or `POST /fhir/Patient/_search` | `resource.search` | `log_search_operations` |
+| `POST /fhir/Patient/$validate` or `POST /fhir/$import` | `fhir.operation` | None |
+| `POST /fhir` with a batch or transaction | `bundle.submit` | None |
+| `POST /fhir/Bundle` | `resource.create` | None |
+
+The HTTP audit event records the outcome of the request. For asynchronous imports, acceptance does not imply that the import finished. For batches, check individual entry responses. The middleware records the operation name in `entity.description` and omits URL query parameters.
+
 ### Subscriptions
 
 ```toml
