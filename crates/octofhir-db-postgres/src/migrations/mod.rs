@@ -90,6 +90,11 @@ macro_rules! embedded_migrations {
                 "package_dependencies",
                 include_str!("../../migrations/20261215000001_package_dependencies.sql"),
             ),
+            (
+                20261226000001i64,
+                "date_index_bounds",
+                include_str!("../../migrations/20261226000001_date_index_bounds.sql"),
+            ),
         ]
     };
 }

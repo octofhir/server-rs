@@ -438,3 +438,33 @@ async fn repeated_date_bounds_match_independent_occurrences() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn indexed_date_bounds_match_the_original_aggregate() {
+    let (_container, pool, _) = fixture().await;
+    // Existing expression indexes retain their keys when the functions are
+    // replaced. Compare both sides against the expression used to build them.
+    let mismatches: i64 = sqlx_core::query_scalar::query_scalar(
+        r#"WITH examples(resource) AS (VALUES
+              ('{}'::jsonb),
+              ('{"v":null}'), ('{"v":[]}'), ('{"v":"not a date"}'),
+              ('{"v":["2024",null,"2020-02","2024-02-29",false,{}]}'),
+              ('{"v":["2024-05-02T01:00:00+09:00","2024-05-01T23:59:59.123Z"]}'),
+              ('{"v":{"end":"2021-01"}}'), ('{"v":{"start":"2024-01"}}'),
+              ('{"v":[{"start":"2023"},{"end":"2025"}],"event":["2021","2030"]}')
+           ), inputs(paths) AS (VALUES
+              (ARRAY[]::jsonpath[]), (NULL::jsonpath[]),
+              (ARRAY['$.v[*]',NULL,'$.v.start[*]','$.event[*]']::jsonpath[]),
+              (ARRAY['$.v[*]','$.v.end[*]','$.event[*]']::jsonpath[])
+           )
+           SELECT count(*) FROM examples CROSS JOIN inputs
+           WHERE fhir_extract_date_min(resource, paths) IS DISTINCT FROM
+                 (SELECT min(fhir_date_bound(v, 'min')) FROM unnest(fhir_extract_text(resource, paths)) v)
+              OR fhir_extract_date_max(resource, paths) IS DISTINCT FROM
+                 (SELECT max(fhir_date_bound(v, 'max')) FROM unnest(fhir_extract_text(resource, paths)) v)"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mismatches, 0);
+}
