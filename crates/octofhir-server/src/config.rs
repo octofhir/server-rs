@@ -282,6 +282,9 @@ pub struct ServerConfig {
     pub write_timeout_ms: u32,
     #[serde(default = "default_bundle_timeout_ms")]
     pub bundle_timeout_ms: u32,
+    /// Overlap independent, unconditional creates in FHIR batch requests.
+    #[serde(default)]
+    pub parallel_batch_creates: bool,
     /// Maximum identities per predicate when solving a dependent reference graph.
     #[serde(default = "default_conditional_reference_candidates")]
     pub max_conditional_reference_candidates: usize,
@@ -347,6 +350,7 @@ impl Default for ServerConfig {
             read_timeout_ms: default_read_timeout_ms(),
             write_timeout_ms: default_write_timeout_ms(),
             bundle_timeout_ms: default_bundle_timeout_ms(),
+            parallel_batch_creates: false,
             max_conditional_reference_candidates: default_conditional_reference_candidates(),
             max_conditional_reference_assignments: default_conditional_reference_assignments(),
             max_conditional_reference_total_candidates:

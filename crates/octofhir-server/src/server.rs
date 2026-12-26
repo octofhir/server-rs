@@ -128,6 +128,7 @@ pub struct AppStateInner {
     pub db_pool: Arc<sqlx_postgres::PgPool>,
     /// Separate bounded sessions for DICOM import locks, outside the FHIR pool.
     pub(crate) dicom_lock_pool: sqlx_postgres::PgPool,
+    pub(crate) batch_create_slots: Option<Semaphore>,
     pub(crate) dicom_streams: Arc<tokio::sync::Semaphore>,
     pub(crate) dicom_watch_pool: sqlx_postgres::PgPool,
     /// Read replica pool (falls back to db_pool if no replica configured)
@@ -2036,6 +2037,11 @@ async fn build_app_with_runtime(
         operation_handlers,
         validation_service,
         gateway_router: (*gateway_router).clone(),
+        // Limit concurrent batch creates across requests, leaving headroom for
+        // interactive traffic. A slot covers a handler, not a checked-out connection.
+        batch_create_slots: cfg.server.parallel_batch_creates.then(|| {
+            Semaphore::new(((db_pool.options().get_max_connections() as usize * 3) / 4).max(1))
+        }),
         dicom_streams: Arc::new(tokio::sync::Semaphore::new(
             cfg.dicom.max_concurrent_streams as usize,
         )),

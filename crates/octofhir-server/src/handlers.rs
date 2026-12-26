@@ -7390,6 +7390,54 @@ async fn process_transaction_entry_with_tx(
     }
 }
 
+fn plain_batch_create(entry: &Value) -> bool {
+    let request = &entry["request"];
+    request["method"] == "POST"
+        && request.get("ifNoneExist").is_none()
+        && request.get("ifMatch").is_none()
+        && request["url"]
+            .as_str()
+            .is_some_and(|url| !url.is_empty() && !url.contains(['?', '/']))
+}
+
+async fn process_batch_entry(
+    state: &crate::server::AppState,
+    entry: &Value,
+    include_resource: bool,
+    auth: &octofhir_auth::middleware::AuthContext,
+    headers: &HeaderMap,
+) -> Result<Value, ApiError> {
+    validate_bundle_entry(entry)?;
+    let method = entry["request"]["method"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        let authorization = crate::authorization::authorize_batch_write(state, auth, entry)?;
+        return crate::bundle_write::execute(
+            state,
+            entry,
+            authorization,
+            headers,
+            include_resource,
+        )
+        .await;
+    }
+
+    let visibility = crate::authorization::authorize_entry(state, auth, entry).await?;
+    let search = prepare_bundle_search(state, entry, visibility, headers).await?;
+    let read = crate::authorization::prepare_entry_read(state, auth, entry).await?;
+    if let Some(prepared) = search.as_ref() {
+        execute_bundle_search(state, prepared).await
+    } else if matches!(method.as_str(), "GET" | "HEAD") {
+        process_get_entry(state, entry, read.as_ref())
+            .await
+            .map(|(response, _)| response)
+    } else {
+        Err(ApiError::bad_request("Unsupported batch interaction"))
+    }
+}
+
 /// Process a batch bundle non-atomically - each entry is independent
 async fn process_batch(
     state: &crate::server::AppState,
@@ -7402,89 +7450,46 @@ async fn process_batch(
         .as_array()
         .ok_or_else(|| ApiError::bad_request("Missing or invalid bundle entries"))?;
 
-    if entries.is_empty() {
-        let response_bundle = json!({
-            "resourceType": "Bundle",
-            "type": "batch-response",
-            "entry": []
-        });
-        return Ok((StatusCode::OK, Json(response_bundle)));
-    }
-
-    let mut response_entries: Vec<Value> = Vec::new();
-
-    // Process each entry independently (no rollback on failure)
+    use futures::{StreamExt, stream::FuturesOrdered};
+    // Only unconditional create-only bundles may overlap. Keep mixed and
+    // conditional interactions sequential, including their authorization checks.
+    let slots = state
+        .batch_create_slots
+        .as_ref()
+        .filter(|_| entries.len() > 1 && entries.iter().all(plain_batch_create));
+    // Keep the window bounded and in request order. Dropping the request
+    // cancels pending futures instead of leaving detached writes running.
+    let mut response_entries = Vec::with_capacity(entries.len());
+    let mut pending = FuturesOrdered::new();
     for entry in entries {
-        if let Err(error) = validate_bundle_entry(entry) {
-            response_entries.push(json!({"response": {
-                "status": format!("{} {}", error.status_code().as_u16(), error.status_code().canonical_reason().unwrap_or("Error")),
-                "outcome": error.to_operation_outcome()
-            }}));
+        let run = async move {
+            let _slot = if let Some(slots) = slots {
+                Some(slots.acquire().await.expect("batch semaphore stays open"))
+            } else {
+                None
+            };
+            let mut response = process_batch_entry(state, entry, include_resource, auth, headers)
+                .await.unwrap_or_else(|error| {
+                    let status = error.status_code();
+                    json!({"response": {
+                        "status": format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or("Error")),
+                        "outcome": error.to_operation_outcome()
+                    }})
+                });
+            rebase_bundle_response_urls(state, &mut response);
+            response
+        };
+        if slots.is_none() {
+            response_entries.push(run.await);
             continue;
         }
-        let method = entry["request"]["method"]
-            .as_str()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
-            let result = async {
-                let authorization =
-                    crate::authorization::authorize_batch_write(state, auth, entry)?;
-                crate::bundle_write::execute(state, entry, authorization, headers, include_resource)
-                    .await
-            }
-            .await;
-            response_entries.push(match result {
-                Ok(response) => response,
-                Err(error) => json!({"response":{
-                    "status":format!("{} {}",error.status_code().as_u16(),error.status_code().canonical_reason().unwrap_or("Error")),
-                    "outcome":error.to_operation_outcome()
-                }}),
-            });
-            continue;
-        }
-        let admission = async {
-            let visibility = crate::authorization::authorize_entry(state, auth, entry).await?;
-            let search = prepare_bundle_search(state, entry, visibility, headers).await?;
-            let read = crate::authorization::prepare_entry_read(state, auth, entry).await?;
-            Ok::<_, ApiError>((search, read))
-        }
-        .await;
-        let (prepared_search, prepared_read) = match admission {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                response_entries.push(json!({"response": {
-                    "status": format!("{} {}", error.status_code().as_u16(), error.status_code().canonical_reason().unwrap_or("Error")),
-                    "outcome": error.to_operation_outcome()
-                }}));
-                continue;
-            }
-        };
-        let result = if let Some(prepared) = prepared_search.as_ref() {
-            execute_bundle_search(state, prepared).await
-        } else if matches!(method.as_str(), "GET" | "HEAD") {
-            process_get_entry(state, entry, prepared_read.as_ref())
-                .await
-                .map(|(response, _)| response)
-        } else {
-            Err(ApiError::bad_request("Unsupported batch interaction"))
-        };
-        match result {
-            Ok(response_entry) => response_entries.push(response_entry),
-            Err(e) => {
-                // For batch, return error response for this entry and continue
-                response_entries.push(json!({
-                    "response": {
-                        "status": format!("{} {}", e.status_code().as_u16(), e.status_code().canonical_reason().unwrap_or("Error")),
-                        "outcome": e.to_operation_outcome()
-                    }
-                }));
-            }
+        pending.push_back(run);
+        if pending.len() == 2 {
+            response_entries.push(pending.next().await.expect("non-empty batch window"));
         }
     }
-
-    for entry in &mut response_entries {
-        rebase_bundle_response_urls(state, entry);
+    while let Some(response) = pending.next().await {
+        response_entries.push(response);
     }
     let response_bundle = json!({
         "resourceType": "Bundle",

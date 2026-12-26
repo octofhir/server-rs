@@ -1681,7 +1681,9 @@ async fn bundle_entry_validation_preserves_transaction_atomicity() {
 #[tokio::test]
 async fn test_batch_partial_failure_preserves_successful_siblings() {
     let (_container, postgres_url) = start_postgres().await;
-    let config = create_config(&postgres_url);
+    let mut config = create_config(&postgres_url);
+    assert!(!config.server.parallel_batch_creates);
+    config.server.parallel_batch_creates = true;
     let (base, shutdown, handle) = start_server(&config).await;
     test_batch_partial_failure(&base).await;
     test_batch_invalid_resource_per_entry_422_siblings_persist(&base).await;
@@ -2747,8 +2749,20 @@ async fn test_batch_invalid_resource_per_entry_422_siblings_persist(base: &str) 
                 "request": {"method": "POST", "url": "Patient"}
             },
             {
-                // Invalid: Patient with no required name element.
+                // Invalid primitive type can fail before earlier inserts finish.
                 "resource": {"resourceType": "Patient", "active": "not-a-boolean"},
+                "request": {"method": "POST", "url": "Patient"}
+            },
+            {
+                "resource": {"resourceType": "Organization", "name": "BatchOrg"},
+                "request": {"method": "POST", "url": "Organization"}
+            },
+            {
+                "resource": {"resourceType": "Patient", "name": [{"family": "BatchFourth"}]},
+                "request": {"method": "POST", "url": "Patient"}
+            },
+            {
+                "resource": {"resourceType": "Patient", "name": [{"family": "BatchFifth"}]},
                 "request": {"method": "POST", "url": "Patient"}
             }
         ]
@@ -2756,6 +2770,7 @@ async fn test_batch_invalid_resource_per_entry_422_siblings_persist(base: &str) 
 
     let resp = client
         .post(base)
+        .header("Prefer", "return=representation")
         .header("content-type", "application/fhir+json")
         .json(&bundle)
         .send()
@@ -2765,7 +2780,11 @@ async fn test_batch_invalid_resource_per_entry_422_siblings_persist(base: &str) 
     let response_bundle: Value = resp.json().await.expect("parse response");
     assert_eq!(response_bundle["type"], "batch-response");
     let entries = response_bundle["entry"].as_array().expect("entries");
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0]["resource"]["name"][0]["family"], "BatchValid");
+    assert_eq!(entries[2]["resource"]["name"], "BatchOrg");
+    assert_eq!(entries[3]["resource"]["name"][0]["family"], "BatchFourth");
+    assert_eq!(entries[4]["resource"]["name"][0]["family"], "BatchFifth");
 
     let first_status = entries[0]["response"]["status"].as_str().unwrap_or("");
     assert!(

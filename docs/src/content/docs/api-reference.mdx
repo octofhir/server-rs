@@ -169,7 +169,17 @@ Content-Type: application/fhir+json
 }
 ```
 
-Independent execution of each entry.
+Each entry succeeds or fails independently. Entries run sequentially by default.
+Set `server.parallel_batch_creates = true` in TOML to run up to two entries at
+a time in batches containing only unconditional `POST Type` creates. Responses
+stay in request order. Mixed batches, conditional writes and transactions
+keep their existing execution order.
+
+All parallel batches share a limit of three quarters of the primary PostgreSQL
+pool size, rounded down with a minimum of one. The limit counts active entry
+handlers, not connections. Measure both batch and interactive read latency
+under your workload before enabling it. At saturation, queuing can increase
+batch tail latency.
 
 ## Operations
 
