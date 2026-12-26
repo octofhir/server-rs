@@ -17,3 +17,11 @@ if grep -E '^(octofhir-graphql|async-graphql|async-lsp|fml-lsp|parquet|arrow-arr
   echo "Unexpected dependency in the minimal server" >&2
   exit 1
 fi
+
+# Keep operation tests independent of the application and database drivers.
+operations=$(cargo tree --locked --edges normal --prefix none --format '{p}' \
+  -p octofhir-bulk -p octofhir-graph -p octofhir-measure -p octofhir-terminology-ops)
+if grep -E '^(octofhir-server|octofhir-db-postgres|axum|sqlx-core|sqlx-postgres|reqwest) v' <<<"$operations"; then
+  echo "Unexpected server dependency in an operation library" >&2
+  exit 1
+fi

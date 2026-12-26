@@ -1,0 +1,18 @@
+[package]
+name = "octofhir-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FHIR GraphDefinition parsing and bounded resource traversal"
+publish = false
+
+[dependencies]
+octofhir-fhirpath.workspace = true
+octofhir-storage.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+octofhir-core.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }

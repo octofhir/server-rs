@@ -1196,31 +1196,7 @@ impl Default for McpConfig {
     }
 }
 
-/// Version of the Bulk Data Access IG that `$export` follows.
-///
-/// STU 4 removes parts of STU 3 rather than adding to it, so one endpoint cannot
-/// be exact for both: GET kick-off, comma-delimited values and the `request`
-/// manifest field are gone, `error` became `outcome`, and `includeAssociatedData`
-/// became a Coding. `$bulk-submit` only adds operations and is independent of this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BulkSpecVersion {
-    /// Published STU 3 (3.0.0): GET and POST kick-off, `error` in the manifest.
-    #[default]
-    Stu3,
-    /// STU 4 (4.0.0-ballot): POST kick-off only, `outcome` in the manifest.
-    Stu4,
-}
-
-impl BulkSpecVersion {
-    /// Version of the OperationDefinitions this mode implements.
-    pub fn ig_version(self) -> &'static str {
-        match self {
-            Self::Stu3 => "3.0.0",
-            Self::Stu4 => "4.0.0-ballot",
-        }
-    }
-}
+pub use octofhir_bulk::BulkSpecVersion;
 
 /// Bulk Data Export configuration (FHIR Bulk Data Access IG)
 ///

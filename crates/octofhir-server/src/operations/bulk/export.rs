@@ -11,7 +11,7 @@
 use crate::operations::handler::OperationLevel;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
@@ -35,42 +35,11 @@ use crate::operations::handler::{OperationError, OperationHandler};
 use crate::server::AppState;
 use octofhir_sof::ViewDefinition;
 
-use super::NDJSON_CONTENT_TYPE;
 use super::manifest::{ManifestFile, ManifestHeader, ManifestPages};
 use super::s3::{ExportBucket, check_destination, job_destination};
 use super::status::{AssociatedData, BulkExportLevel, BulkExportParams};
 use super::writer::{ClosedFile, NdjsonWriter};
-
-/// Parameters this server accepts on a kick-off request.
-const EXPORT_PARAMETERS: [&str; 12] = [
-    "_outputFormat",
-    "_since",
-    "_until",
-    "_type",
-    "_elements",
-    "_typeFilter",
-    "patient",
-    "includeAssociatedData",
-    "organizeOutputBy",
-    "allowPartialManifests",
-    "_storageProvider",
-    "_storageBucket",
-];
-
-/// Parameters with cardinality 0..1.
-const SINGLE_VALUED: [&str; 7] = [
-    "_outputFormat",
-    "_since",
-    "_until",
-    "organizeOutputBy",
-    "allowPartialManifests",
-    "_storageProvider",
-    "_storageBucket",
-];
-
-/// Parameters STU 3 lets a client comma-delimit. A comma inside `_typeFilter` is
-/// part of the search value, so it is not one of them.
-const COMMA_DELIMITED: [&str; 4] = ["_type", "_elements", "patient", "includeAssociatedData"];
+use octofhir_bulk::{block_owners, latest_provenance};
 
 /// File group names beside resource types (which always start with a capital).
 const OUTCOME_FILE: &str = "outcome";
@@ -83,73 +52,6 @@ const BLOCK_PATIENTS: usize = 100;
 
 /// Target references per Provenance search.
 const PROVENANCE_TARGETS: usize = 200;
-
-/// The value of one Parameters entry as text, checked against the type the IG gives it.
-fn parameter_text(
-    name: &str,
-    parameter: &Value,
-    spec: BulkSpecVersion,
-) -> Result<String, OperationError> {
-    let invalid =
-        || OperationError::InvalidParameters(format!("Export {name} requires a value of its type"));
-    let values: Vec<_> = parameter
-        .as_object()
-        .ok_or_else(|| OperationError::InvalidParameters("Invalid export parameter".into()))?
-        .iter()
-        .filter(|(key, _)| key.starts_with("value"))
-        .collect();
-    if values.len() != 1 || parameter.get("resource").is_some() || parameter.get("part").is_some() {
-        return Err(OperationError::InvalidParameters(format!(
-            "Export {name} requires one primitive value"
-        )));
-    }
-    let (key, value) = values[0];
-    if spec == BulkSpecVersion::Stu4 && name == "includeAssociatedData" && key != "valueCoding" {
-        return Err(OperationError::InvalidParameters(
-            "includeAssociatedData requires a Coding".into(),
-        ));
-    }
-    match (name, value) {
-        ("patient", Value::Object(reference)) => reference
-            .get("reference")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(invalid),
-        ("includeAssociatedData", Value::Object(coding)) => coding
-            .get("code")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(invalid),
-        ("allowPartialManifests", Value::Bool(flag)) => Ok(flag.to_string()),
-        (_, Value::String(text)) => Ok(text.clone()),
-        _ => Err(invalid()),
-    }
-}
-
-/// `true` for `element` and `Type.element`; the IG permits root elements only.
-fn valid_element(element: &str) -> bool {
-    let name = match element.split_once('.') {
-        Some((resource_type, name)) => {
-            if !resource_type.starts_with(|c: char| c.is_ascii_uppercase()) {
-                return false;
-            }
-            name
-        }
-        None => element,
-    };
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-fn parse_instant(name: &str, value: &str) -> Result<DateTime<Utc>, OperationError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|instant| instant.with_timezone(&Utc))
-        .map_err(|_| {
-            OperationError::InvalidParameters(format!("Export {name} requires an instant"))
-        })
-}
 
 fn bad_input(message: String) -> OperationError {
     OperationError::InvalidParameters(message)
@@ -191,187 +93,22 @@ impl ExportOperation {
         }
     }
 
-    /// Parse export parameters from the operation params. Under
-    /// `Prefer: handling=lenient` unsupported input is dropped and remembered for
-    /// the manifest; otherwise it is refused, as the IG recommends.
     fn parse_params(
         &self,
         params: &Value,
         lenient: bool,
     ) -> Result<BulkExportParams, OperationError> {
-        let spec = self.config.spec_version;
-        let mut ignored = Vec::new();
-        let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if params["resourceType"] == "Parameters" {
-            for parameter in params["parameter"].as_array().ok_or_else(|| {
-                OperationError::InvalidParameters(
-                    "Export requires a Parameters.parameter array".into(),
-                )
-            })? {
-                let name = parameter["name"].as_str().ok_or_else(|| {
-                    OperationError::InvalidParameters("Export parameter requires a name".into())
-                })?;
-                if !EXPORT_PARAMETERS.contains(&name) {
-                    if lenient {
-                        ignored.push(format!("Ignored unsupported parameter {name}"));
-                        continue;
-                    }
-                    return Err(bad_input(format!("Unsupported export parameter: {name}")));
-                }
-                let value = parameter_text(name, parameter, spec)?;
-                values.entry(name.into()).or_default().push(value);
-            }
-        } else {
-            for name in EXPORT_PARAMETERS {
-                if let Some(value) = params.get(name) {
-                    let text = value.as_str().ok_or_else(|| {
-                        OperationError::InvalidParameters(format!(
-                            "Export {name} requires a string value"
-                        ))
-                    })?;
-                    values.insert(name.into(), vec![text.to_owned()]);
-                }
-            }
-        }
-        for name in SINGLE_VALUED {
-            if values.get(name).is_some_and(|values| values.len() != 1) {
-                return Err(bad_input(format!("Export {name} permits only one value")));
-            }
-        }
-        for name in COMMA_DELIMITED {
-            let Some(entries) = values.get_mut(name) else {
-                continue;
-            };
-            if spec == BulkSpecVersion::Stu4 && entries.iter().any(|value| value.contains(',')) {
-                return Err(bad_input(format!(
-                    "Export {name} repeats the parameter instead of comma-delimiting its values"
-                )));
-            }
-            *entries = entries
-                .iter()
-                .flat_map(|value| value.split(','))
-                .map(|value| value.trim().to_owned())
-                .collect();
-        }
-        let single = |name: &str| values.get(name).and_then(|values| values.first());
-
-        // Validate output format if specified
-        let output_format = single("_outputFormat").cloned();
-        if let Some(format) = &output_format
-            && !matches!(
-                format.as_str(),
-                NDJSON_CONTENT_TYPE | "ndjson" | "application/ndjson"
-            )
-        {
-            return Err(bad_input(format!(
-                "Unsupported _outputFormat: {format}. Only {NDJSON_CONTENT_TYPE} is supported."
-            )));
-        }
-
-        let since = single("_since")
-            .map(|value| parse_instant("_since", value))
-            .transpose()?;
-        let until = single("_until")
-            .map(|value| parse_instant("_until", value))
-            .transpose()?;
-        if let (Some(since), Some(until)) = (since, until)
-            && until <= since
-        {
-            return Err(bad_input("Export _until must be later than _since".into()));
-        }
-
-        let mut elements = Vec::new();
-        for element in values.get("_elements").into_iter().flatten() {
-            if valid_element(element) {
-                elements.push(element.clone());
-            } else if lenient {
-                ignored.push(format!("Ignored _elements value {element}"));
-            } else {
-                return Err(bad_input(format!(
-                    "_elements permits only root elements, not {element}"
-                )));
-            }
-        }
-
-        let mut associated_data = None;
-        for code in values.get("includeAssociatedData").into_iter().flatten() {
-            match code.as_str() {
-                // The least restrictive value wins when several are given.
-                "RelevantProvenanceResources" => {
-                    associated_data = Some(AssociatedData::RelevantProvenanceResources);
-                }
-                "LatestProvenanceResources" => {
-                    associated_data.get_or_insert(AssociatedData::LatestProvenanceResources);
-                }
-                _ if lenient => {
-                    ignored.push(format!("Ignored includeAssociatedData value {code}"));
-                }
-                _ => {
-                    return Err(bad_input(format!(
-                        "Unsupported includeAssociatedData value: {code}"
-                    )));
-                }
-            }
-        }
-
-        let organize_output_by = match single("organizeOutputBy").map(String::as_str) {
-            None => None,
-            Some("Patient") => Some("Patient".to_owned()),
-            Some(other) if lenient => {
-                ignored.push(format!("Ignored organizeOutputBy {other}"));
-                None
-            }
-            Some(other) => {
-                return Err(bad_input(format!(
-                    "organizeOutputBy supports Patient only, not {other}"
-                )));
-            }
-        };
-
-        let allow_partial_manifests = match single("allowPartialManifests").map(String::as_str) {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(_) => {
-                return Err(bad_input("allowPartialManifests must be boolean".into()));
-            }
-        };
-
-        let s3_destination = match (single("_storageProvider"), single("_storageBucket")) {
-            (None, None) => None,
-            (Some(provider), Some(bucket)) => {
-                let destination = BulkExportS3Config {
-                    provider: provider.clone(),
-                    bucket: bucket.clone(),
-                };
-                destination.validate().map_err(bad_input)?;
-                Some(destination)
-            }
-            _ => {
-                return Err(bad_input(
-                    "Provide _storageProvider and _storageBucket together".into(),
-                ));
-            }
-        };
-        let joined = |name: &str| values.get(name).map(|values| values.join(","));
-        let params = BulkExportParams {
-            output_format,
-            since,
-            until,
-            resource_types: joined("_type"),
-            type_filter: joined("_typeFilter"),
-            group_id: None,
-            elements,
-            patients: values.get("patient").cloned().unwrap_or_default(),
-            associated_data,
-            organize_output_by,
-            allow_partial_manifests,
-            s3_destination,
-            ignored,
-        };
-        params
-            .get_type_filters()
-            .map_err(OperationError::InvalidParameters)?;
-        Ok(params)
+        octofhir_bulk::parse_params(
+            self.config.spec_version,
+            params,
+            lenient,
+            |provider, bucket| {
+                let destination = BulkExportS3Config { provider, bucket };
+                destination.validate()?;
+                Ok(destination)
+            },
+        )
+        .map_err(bad_input)
     }
 
     /// Resolve `patient` to Patient ids this export can serve. The IG asks for an
@@ -1701,92 +1438,6 @@ fn parse_stored(entry: &RawStoredResource) -> Result<Value, String> {
         .map_err(|error| format!("Stored {} is not JSON: {error}", entry.id))
 }
 
-/// `Type/id` of a reference, without a base URL or version.
-fn reference_target(reference: &str) -> Option<&str> {
-    let unversioned = reference
-        .rsplit_once("/_history/")
-        .map_or(reference, |(target, _)| target);
-    let mut parts = unversioned.rsplitn(3, '/');
-    let id = parts.next()?;
-    let resource_type = parts.next()?;
-    Some(&unversioned[unversioned.len() - id.len() - resource_type.len() - 1..])
-}
-
-/// Every Patient id `value` refers to, at any depth.
-fn collect_patient_references<'v>(value: &'v Value, found: &mut Vec<&'v str>) {
-    match value {
-        Value::Object(fields) => {
-            for (name, field) in fields {
-                if name == "reference"
-                    && let Some(id) = field
-                        .as_str()
-                        .and_then(reference_target)
-                        .and_then(|target| target.strip_prefix("Patient/"))
-                {
-                    found.push(id);
-                } else {
-                    collect_patient_references(field, found);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_patient_references(item, found);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The Patients of `members` whose block holds this resource.
-fn block_owners(
-    resource_type: &str,
-    id: &str,
-    resource: &Value,
-    members: &HashSet<&str>,
-) -> Vec<String> {
-    if resource_type == "Patient" && members.contains(id) {
-        return vec![id.to_owned()];
-    }
-    let mut referenced = Vec::new();
-    collect_patient_references(resource, &mut referenced);
-    referenced.sort_unstable();
-    referenced.dedup();
-    referenced
-        .into_iter()
-        .filter(|patient| members.contains(patient))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The ids of the newest Provenance of each target.
-fn latest_provenance<'a>(found: &'a HashMap<String, Value>, targets: &[String]) -> Vec<&'a String> {
-    let wanted: HashSet<&str> = targets.iter().map(String::as_str).collect();
-    let mut newest: HashMap<&str, (DateTime<Utc>, &String)> = HashMap::new();
-    for (id, provenance) in found {
-        let recorded = provenance["recorded"]
-            .as_str()
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map_or(DateTime::<Utc>::MIN_UTC, |value| value.with_timezone(&Utc));
-        for target in provenance["target"].as_array().into_iter().flatten() {
-            let Some(target) = target["reference"].as_str().and_then(reference_target) else {
-                continue;
-            };
-            if !wanted.contains(target) {
-                continue;
-            }
-            let entry = newest.entry(target).or_insert((recorded, id));
-            if (recorded, id) > (entry.0, entry.1) {
-                *entry = (recorded, id);
-            }
-        }
-    }
-    let mut ids: Vec<&String> = newest.into_values().map(|(_, id)| id).collect();
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
 /// Get all available resource types from storage
 async fn get_all_resource_types(state: &AppState) -> Result<Vec<String>, String> {
     let mut types: Vec<_> = state
@@ -1881,37 +1532,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_params_empty() {
-        let config = BulkExportConfig::default();
-        let op = ExportOperation::new(config);
-        let params = json!({});
-        let result = op.parse_params(&params, false).unwrap();
-        assert!(result.output_format.is_none());
-        assert!(result.since.is_none());
-    }
-
-    #[test]
-    fn test_parse_params_with_values() {
-        let config = BulkExportConfig::default();
-        let op = ExportOperation::new(config);
-        let params = json!({
-            "_outputFormat": "application/fhir+ndjson",
-            "_type": "Patient,Observation",
-            "_since": "2024-01-01T00:00:00Z"
-        });
-        let result = op.parse_params(&params, false).unwrap();
-        assert_eq!(
-            result.output_format,
-            Some("application/fhir+ndjson".to_string())
-        );
-        assert_eq!(
-            result.resource_types,
-            Some("Patient,Observation".to_string())
-        );
-        assert!(result.since.is_some());
-    }
-
-    #[test]
     fn s3_export_parameters_select_a_destination_and_require_both_values() {
         let operation = ExportOperation::new(BulkExportConfig::default());
         let get = json!({"_storageProvider": "local-rustfs", "_storageBucket": "private-a"});
@@ -1935,199 +1555,5 @@ mod tests {
         ] {
             assert!(operation.parse_params(&invalid, true).is_err());
         }
-    }
-
-    #[test]
-    fn test_parse_params_invalid_format() {
-        let config = BulkExportConfig::default();
-        let op = ExportOperation::new(config);
-        let params = json!({
-            "_outputFormat": "application/json"
-        });
-        let result = op.parse_params(&params, false);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn export_parameters_preserve_repeats_and_reject_invalid_since() {
-        let op = ExportOperation::new(BulkExportConfig::default());
-        let params = json!({"resourceType":"Parameters","parameter":[
-            {"name":"_type","valueString":"Patient"},
-            {"name":"_type","valueString":"Observation"},
-            {"name":"_outputFormat","valueCode":"application/ndjson"},
-            {"name":"_since","valueInstant":"2025-02-28T12:00:00Z"}
-        ]});
-        let parsed = op.parse_params(&params, false).unwrap();
-        assert_eq!(parsed.get_resource_types(), vec!["Patient", "Observation"]);
-        assert!(parsed.since.is_some());
-        for parameter in [
-            json!({"name":"_since","valueString":"invalid"}),
-            json!({"name":"_since","valueString":"2025-02-28"}),
-            json!({"name":"_type","valueBoolean":true}),
-            json!({"name":"_type","valueString":"Patient","valueCode":"Observation"}),
-            json!({"name":"unknown","valueString":"Patient"}),
-        ] {
-            assert!(
-                op.parse_params(
-                    &json!({"resourceType":"Parameters","parameter":[parameter]}),
-                    false
-                )
-                .is_err()
-            );
-        }
-    }
-
-    fn parse_stu4(parameters: Value) -> Result<BulkExportParams, OperationError> {
-        let config = BulkExportConfig {
-            spec_version: BulkSpecVersion::Stu4,
-            ..Default::default()
-        };
-        ExportOperation::new(config).parse_params(
-            &json!({"resourceType":"Parameters","parameter":parameters}),
-            false,
-        )
-    }
-
-    #[test]
-    fn export_parameters_cover_the_ig_list() {
-        let op = ExportOperation::new(BulkExportConfig::default());
-        let parsed = op
-            .parse_params(
-                &json!({"resourceType":"Parameters","parameter":[
-                    {"name":"_since","valueInstant":"2025-01-01T00:00:00Z"},
-                    {"name":"_until","valueInstant":"2025-02-01T00:00:00Z"},
-                    {"name":"_elements","valueString":"id,Patient.name"},
-                    {"name":"patient","valueReference":{"reference":"Patient/1"}},
-                    {"name":"patient","valueReference":{"reference":"Patient/2"}},
-                    {"name":"includeAssociatedData","valueCode":"LatestProvenanceResources"},
-                    {"name":"includeAssociatedData","valueCode":"RelevantProvenanceResources"},
-                    {"name":"organizeOutputBy","valueString":"Patient"},
-                    {"name":"allowPartialManifests","valueBoolean":true}
-                ]}),
-                false,
-            )
-            .unwrap();
-        assert!(parsed.until.is_some());
-        assert_eq!(parsed.elements, vec!["id", "Patient.name"]);
-        assert_eq!(parsed.patients, vec!["Patient/1", "Patient/2"]);
-        assert_eq!(
-            parsed.associated_data,
-            Some(AssociatedData::RelevantProvenanceResources),
-            "the least restrictive value wins"
-        );
-        assert_eq!(parsed.organize_output_by.as_deref(), Some("Patient"));
-        assert!(parsed.allow_partial_manifests);
-    }
-
-    #[test]
-    fn unsupported_input_is_refused_unless_the_request_is_lenient() {
-        let op = ExportOperation::new(BulkExportConfig::default());
-        for parameter in [
-            json!({"name":"organizeOutputBy","valueString":"Encounter"}),
-            json!({"name":"includeAssociatedData","valueCode":"_custom"}),
-            json!({"name":"_elements","valueString":"Patient.name.family"}),
-            json!({"name":"unknown","valueString":"x"}),
-        ] {
-            let request = json!({"resourceType":"Parameters","parameter":[parameter]});
-            assert!(op.parse_params(&request, false).is_err(), "{request}");
-            let lenient = op.parse_params(&request, true).unwrap();
-            assert_eq!(lenient.ignored.len(), 1, "{request}");
-        }
-        assert!(
-            op.parse_params(
-                &json!({"resourceType":"Parameters","parameter":[
-                    {"name":"_since","valueInstant":"2025-02-01T00:00:00Z"},
-                    {"name":"_until","valueInstant":"2025-01-01T00:00:00Z"}
-                ]}),
-                true
-            )
-            .is_err(),
-            "an empty window is a client error even when lenient"
-        );
-    }
-
-    #[test]
-    fn stu4_refuses_what_it_removed() {
-        assert!(parse_stu4(json!([{"name":"_type","valueString":"Patient,Observation"}])).is_err());
-        assert!(
-            parse_stu4(
-                json!([{"name":"includeAssociatedData","valueCode":"LatestProvenanceResources"}])
-            )
-            .is_err()
-        );
-        let parsed = parse_stu4(json!([
-            {"name":"_type","valueString":"Patient"},
-            {"name":"_type","valueString":"Observation"},
-            {"name":"includeAssociatedData","valueCoding":{"code":"LatestProvenanceResources"}}
-        ]))
-        .unwrap();
-        assert_eq!(parsed.get_resource_types(), vec!["Patient", "Observation"]);
-        assert_eq!(
-            parsed.associated_data,
-            Some(AssociatedData::LatestProvenanceResources)
-        );
-    }
-
-    #[test]
-    fn references_reduce_to_their_target() {
-        for (reference, target) in [
-            ("Patient/1", Some("Patient/1")),
-            ("https://example.org/fhir/Patient/1", Some("Patient/1")),
-            ("Patient/1/_history/2", Some("Patient/1")),
-            ("urn:uuid:1", None),
-            ("#contained", None),
-        ] {
-            assert_eq!(reference_target(reference), target, "{reference}");
-        }
-    }
-
-    #[test]
-    fn blocks_hold_what_references_their_patient() {
-        let members = HashSet::from(["a", "b"]);
-        let observation = json!({"subject":{"reference":"Patient/a"},
-            "performer":[{"reference":"https://example.org/fhir/Patient/b"}],
-            "hasMember":[{"reference":"Observation/1"}]});
-        assert_eq!(
-            block_owners("Observation", "1", &observation, &members),
-            vec!["a", "b"]
-        );
-        assert!(
-            block_owners(
-                "Observation",
-                "1",
-                &json!({"subject":{"reference":"Patient/z"}}),
-                &members
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            block_owners("Patient", "a", &json!({}), &members),
-            vec!["a"]
-        );
-    }
-
-    #[test]
-    fn latest_provenance_is_chosen_per_target() {
-        let found = HashMap::from([
-            (
-                "old".to_owned(),
-                json!({"recorded":"2024-01-01T00:00:00Z","target":[{"reference":"Patient/1"}]}),
-            ),
-            (
-                "new".to_owned(),
-                json!({"recorded":"2025-01-01T00:00:00+00:00","target":[{"reference":"Patient/1"}]}),
-            ),
-            (
-                "other".to_owned(),
-                json!({"recorded":"2020-01-01T00:00:00Z","target":[{"reference":"Patient/2"}]}),
-            ),
-        ]);
-        let targets = ["Patient/1".to_owned(), "Patient/2".to_owned()];
-        let mut chosen: Vec<_> = latest_provenance(&found, &targets)
-            .into_iter()
-            .map(String::as_str)
-            .collect();
-        chosen.sort_unstable();
-        assert_eq!(chosen, vec!["new", "other"]);
     }
 }

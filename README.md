@@ -140,6 +140,21 @@ just test-crate octofhir-sof-output
 just test-crate octofhir-promql
 ```
 
+For operation development, run the unit tests of the affected library on save
+with `just watch-crate octofhir-measure`. Use `just test-crate <package>` for
+a single pass. Both commands use the library's own dependency graph.
+
+| Package | Logic tested in isolation |
+| --- | --- |
+| `octofhir-measure` | Population scoring, stratification and MeasureReport assembly |
+| `octofhir-graph` | GraphDefinition parsing, traversal and resource budgets |
+| `octofhir-bulk` | Export parameters, manifest pages and polling |
+| `octofhir-terminology-ops` | Local code lookup, validation, translation, expansion and hierarchy checks |
+
+Run `just test-suite authorization_scopes` for server access checks and
+`just test-suite bulk_data` for the export workflow. Server integration tests
+require Docker.
+
 The API commands use the incremental `dev-fast` profile, omit debug symbols,
 use lighter dependency optimization and keep mimalloc. They work without `ui/dist`.
 Use `just ui-install` once and `just ui-dev` in another terminal to open the

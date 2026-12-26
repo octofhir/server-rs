@@ -14,16 +14,19 @@
 use crate::operations::handler::OperationLevel;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use octofhir_terminology_ops::{
+    find_concept_in_hierarchy,
+    validate_code::{
+        extract_from_codeable_concept, extract_from_coding, infer_system_from_valueset,
+        is_abstract_concept, validate_code_system, validate_in_expansion,
+    },
+};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::canonical::get_manager;
 use crate::operations::{OperationError, OperationHandler};
 use crate::server::AppState;
-
-// ===== Hardening Constants =====
-/// Maximum recursion depth for concept hierarchy traversal
-const MAX_RECURSION_DEPTH: usize = 100;
 
 /// Parameters for the $validate-code operation.
 #[derive(Debug, Default, Deserialize)]
@@ -80,64 +83,7 @@ fn definition_parts(resource_type: &str, definition: &Value, source: &str) -> Ve
     parts
 }
 
-/// Result of code validation.
-#[derive(Debug, Clone, Serialize)]
-pub struct ValidateCodeResult {
-    /// Whether the code is valid
-    pub result: bool,
-    /// Optional message explaining the result
-    pub message: Option<String>,
-    /// Display text for the code (if found)
-    pub display: Option<String>,
-}
-
-impl ValidateCodeResult {
-    /// Create a valid result
-    pub fn valid(display: Option<String>) -> Self {
-        Self {
-            result: true,
-            message: None,
-            display,
-        }
-    }
-
-    /// Create an invalid result with a message
-    pub fn invalid(message: String) -> Self {
-        Self {
-            result: false,
-            message: Some(message),
-            display: None,
-        }
-    }
-
-    /// Convert to FHIR Parameters resource
-    pub fn to_parameters(&self) -> Value {
-        let mut params = vec![json!({
-            "name": "result",
-            "valueBoolean": self.result
-        })];
-
-        if let Some(ref msg) = self.message {
-            params.push(json!({
-                "name": "message",
-                "valueString": msg
-            }));
-        }
-
-        if let Some(ref display) = self.display {
-            params.push(json!({
-                "name": "display",
-                "valueString": display
-            }));
-        }
-
-        json!({
-            "resourceType": "Parameters",
-            "parameter": params
-        })
-    }
-}
-
+pub use octofhir_terminology_ops::validate_code::ValidateCodeResult;
 /// The $validate-code operation handler.
 pub struct ValidateCodeOperation;
 
@@ -244,57 +190,12 @@ impl ValidateCodeOperation {
             ));
         };
 
-        // Search for the code in the CodeSystem's concepts
-        let concepts = code_system
-            .get("concept")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        // Recursively search for the code
-        if let Some(found) = self.find_concept_in_hierarchy(&concepts, code) {
-            let concept_display = found.get("display").and_then(|v| v.as_str());
-
-            // Check if the code is abstract
-            if !abstract_allowed && Self::is_abstract_concept(found) {
-                return Ok(ValidateCodeResult {
-                    result: false,
-                    message: Some(format!(
-                        "Code '{}' is abstract and cannot be used for data entry. Set 'abstractAllowed=true' to allow abstract codes.",
-                        code
-                    )),
-                    display: concept_display.map(String::from),
-                });
-            }
-
-            // If display was provided, validate it matches
-            if let Some(expected_display) = display
-                && let Some(actual_display) = concept_display
-                && actual_display != expected_display
-            {
-                return Ok(ValidateCodeResult {
-                    result: true, // Code is valid, but display doesn't match
-                    message: Some(format!(
-                        "Code '{}' is valid, but display '{}' does not match expected '{}'",
-                        code, actual_display, expected_display
-                    )),
-                    display: Some(actual_display.to_string()),
-                });
-            }
-
-            Ok(ValidateCodeResult::valid(concept_display.map(String::from)))
-        } else {
-            let cs_name = code_system
-                .get("name")
-                .or_else(|| code_system.get("url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-
-            Ok(ValidateCodeResult::invalid(format!(
-                "Code '{}' not found in CodeSystem '{}'",
-                code, cs_name
-            )))
-        }
+        Ok(validate_code_system(
+            &code_system,
+            code,
+            display,
+            abstract_allowed,
+        ))
     }
 
     /// Validate a code against a ValueSet.
@@ -322,20 +223,20 @@ impl ValidateCodeOperation {
 
         // Try to infer system if not provided and inferSystem is true
         let effective_system = if system.is_none() && infer_system {
-            self.infer_system_from_valueset(&value_set)
+            infer_system_from_valueset(&value_set)
         } else {
             system.map(String::from)
         };
 
         // First check if ValueSet has an existing expansion
         if let Some(expansion) = value_set.get("expansion") {
-            return self.validate_in_expansion(
+            return Ok(validate_in_expansion(
                 expansion,
                 code,
                 effective_system.as_deref(),
                 display,
                 abstract_allowed,
-            );
+            ));
         }
 
         // No expansion, need to process compose
@@ -355,75 +256,6 @@ impl ValidateCodeOperation {
         Ok(ValidateCodeResult::invalid(
             "ValueSet has no expansion or compose definition".into(),
         ))
-    }
-
-    /// Validate code against an existing expansion.
-    fn validate_in_expansion(
-        &self,
-        expansion: &Value,
-        code: &str,
-        system: Option<&str>,
-        display: Option<&str>,
-        abstract_allowed: bool,
-    ) -> Result<ValidateCodeResult, OperationError> {
-        let contains = expansion
-            .get("contains")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        for entry in &contains {
-            let entry_code = entry.get("code").and_then(|v| v.as_str()).unwrap_or("");
-            let entry_system = entry.get("system").and_then(|v| v.as_str());
-            let entry_display = entry.get("display").and_then(|v| v.as_str());
-
-            if entry_code == code {
-                // Check system if provided
-                if let Some(expected_system) = system
-                    && entry_system != Some(expected_system)
-                {
-                    continue; // System doesn't match, keep looking
-                }
-
-                // Check if abstract (in expansion, abstract is a boolean property)
-                let is_abstract = entry
-                    .get("abstract")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if !abstract_allowed && is_abstract {
-                    return Ok(ValidateCodeResult {
-                        result: false,
-                        message: Some(format!(
-                            "Code '{}' is abstract and cannot be used for data entry. Set 'abstractAllowed=true' to allow abstract codes.",
-                            code
-                        )),
-                        display: entry_display.map(String::from),
-                    });
-                }
-
-                // Found matching code (and system if provided)
-                if let Some(expected_display) = display
-                    && let Some(actual_display) = entry_display
-                    && actual_display != expected_display
-                {
-                    return Ok(ValidateCodeResult {
-                        result: true,
-                        message: Some(format!(
-                            "Code is valid, but display '{}' does not match expected '{}'",
-                            actual_display, expected_display
-                        )),
-                        display: Some(actual_display.to_string()),
-                    });
-                }
-
-                return Ok(ValidateCodeResult::valid(entry_display.map(String::from)));
-            }
-        }
-
-        Ok(ValidateCodeResult::invalid(format!(
-            "Code '{}' not found in ValueSet expansion",
-            code
-        )))
     }
 
     /// Validate code against ValueSet compose definition.
@@ -484,7 +316,7 @@ impl ValidateCodeOperation {
 
                         if concept_code == Some(code) {
                             // Check if abstract
-                            if !abstract_allowed && Self::is_abstract_concept(concept) {
+                            if !abstract_allowed && is_abstract_concept(concept) {
                                 return Ok(ValidateCodeResult {
                                     result: false,
                                     message: Some(format!(
@@ -526,13 +358,12 @@ impl ValidateCodeOperation {
                                     .cloned()
                                     .unwrap_or_default();
 
-                                if let Some(found) = self.find_concept_in_hierarchy(&concepts, code)
-                                {
+                                if let Some(found) = find_concept_in_hierarchy(&concepts, code) {
                                     let concept_display =
                                         found.get("display").and_then(|v| v.as_str());
 
                                     // Check if abstract
-                                    if !abstract_allowed && Self::is_abstract_concept(found) {
+                                    if !abstract_allowed && is_abstract_concept(found) {
                                         return Ok(ValidateCodeResult {
                                             result: false,
                                             message: Some(format!(
@@ -574,120 +405,6 @@ impl ValidateCodeOperation {
             "Code '{}' not found in ValueSet",
             code
         )))
-    }
-
-    /// Infer the system from a ValueSet when only one system is included.
-    fn infer_system_from_valueset(&self, value_set: &Value) -> Option<String> {
-        let mut systems: Vec<String> = Vec::new();
-
-        // Check expansion first
-        if let Some(expansion) = value_set.get("expansion")
-            && let Some(contains) = expansion.get("contains").and_then(|v| v.as_array())
-        {
-            for entry in contains {
-                if let Some(system) = entry.get("system").and_then(|v| v.as_str())
-                    && !systems.contains(&system.to_string())
-                {
-                    systems.push(system.to_string());
-                }
-            }
-        }
-
-        // Check compose if no expansion
-        if systems.is_empty()
-            && let Some(compose) = value_set.get("compose")
-            && let Some(includes) = compose.get("include").and_then(|v| v.as_array())
-        {
-            for include in includes {
-                if let Some(system) = include.get("system").and_then(|v| v.as_str())
-                    && !systems.contains(&system.to_string())
-                {
-                    systems.push(system.to_string());
-                }
-            }
-        }
-
-        // Only return if there's exactly one system
-        if systems.len() == 1 {
-            tracing::debug!(system = %systems[0], "Inferred system from ValueSet");
-            Some(systems.remove(0))
-        } else {
-            tracing::debug!(
-                system_count = systems.len(),
-                "Cannot infer system: ValueSet contains {} systems",
-                systems.len()
-            );
-            None
-        }
-    }
-
-    /// Check if a concept is abstract (cannot be selected for data entry).
-    fn is_abstract_concept(concept: &Value) -> bool {
-        // Check 'abstract' property on the concept
-        if let Some(is_abstract) = concept.get("abstract").and_then(|v| v.as_bool()) {
-            return is_abstract;
-        }
-
-        // Check 'property' array for 'inactive' or 'notSelectable'
-        if let Some(properties) = concept.get("property").and_then(|v| v.as_array()) {
-            for prop in properties {
-                let code = prop.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                let value = prop
-                    .get("valueBoolean")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                if (code == "notSelectable" || code == "abstract") && value {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
-    /// Find a concept in a hierarchical concept list with depth limiting.
-    fn find_concept_in_hierarchy<'a>(
-        &self,
-        concepts: &'a [Value],
-        code: &str,
-    ) -> Option<&'a Value> {
-        self.find_concept_in_hierarchy_with_depth(concepts, code, 0)
-    }
-
-    /// Internal recursive search with depth tracking.
-    fn find_concept_in_hierarchy_with_depth<'a>(
-        &self,
-        concepts: &'a [Value],
-        code: &str,
-        depth: usize,
-    ) -> Option<&'a Value> {
-        // Guard against excessive recursion depth
-        if depth > MAX_RECURSION_DEPTH {
-            tracing::warn!(
-                depth = depth,
-                code = %code,
-                "Maximum recursion depth exceeded in concept hierarchy search"
-            );
-            return None;
-        }
-
-        for concept in concepts {
-            let concept_code = concept.get("code").and_then(|v| v.as_str()).unwrap_or("");
-
-            if concept_code == code {
-                return Some(concept);
-            }
-
-            // Check nested concepts
-            if let Some(children) = concept.get("concept").and_then(|v| v.as_array())
-                && let Some(found) =
-                    self.find_concept_in_hierarchy_with_depth(children, code, depth + 1)
-            {
-                return Some(found);
-            }
-        }
-        None
     }
 
     /// Load a CodeSystem by URL from canonical manager.
@@ -818,7 +535,7 @@ impl ValidateCodeOperation {
             parts.push(json!({"name": "method", "valueCode": method}));
             let system = system
                 .map(str::to_owned)
-                .or_else(|| self.infer_system_from_valueset(&definition));
+                .or_else(|| infer_system_from_valueset(&definition));
             if let Some(system) = system {
                 let part = match self.find_canonical("CodeSystem", &system).await {
                     Ok((code_system, package)) => json!({
@@ -907,39 +624,6 @@ impl ValidateCodeOperation {
             }
         }
     }
-
-    /// Extract code/system/display from a Coding value.
-    fn extract_from_coding(coding: &Value) -> (Option<String>, Option<String>, Option<String>) {
-        let code = coding
-            .get("code")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let system = coding
-            .get("system")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let display = coding
-            .get("display")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        (code, system, display)
-    }
-
-    /// Extract code/system/display from a CodeableConcept value.
-    /// Returns the first coding that has a code.
-    fn extract_from_codeable_concept(
-        cc: &Value,
-    ) -> (Option<String>, Option<String>, Option<String>) {
-        if let Some(codings) = cc.get("coding").and_then(|v| v.as_array()) {
-            for coding in codings {
-                let (code, system, display) = Self::extract_from_coding(coding);
-                if code.is_some() {
-                    return (code, system, display);
-                }
-            }
-        }
-        (None, None, None)
-    }
 }
 
 impl Default for ValidateCodeOperation {
@@ -969,9 +653,9 @@ impl OperationHandler for ValidateCodeOperation {
 
         // Extract code/system/display from params (with fallback to coding/codeableConcept)
         let (code, system, display) = if let Some(ref coding) = validate_params.coding {
-            Self::extract_from_coding(coding)
+            extract_from_coding(coding)
         } else if let Some(ref cc) = validate_params.codeable_concept {
-            Self::extract_from_codeable_concept(cc)
+            extract_from_codeable_concept(cc)
         } else {
             (
                 validate_params.code.clone(),
@@ -1055,9 +739,9 @@ impl OperationHandler for ValidateCodeOperation {
 
         // Extract code/system/display
         let (code, system, display) = if let Some(ref coding) = validate_params.coding {
-            Self::extract_from_coding(coding)
+            extract_from_coding(coding)
         } else if let Some(ref cc) = validate_params.codeable_concept {
-            Self::extract_from_codeable_concept(cc)
+            extract_from_codeable_concept(cc)
         } else {
             (
                 validate_params.code.clone(),
@@ -1148,9 +832,9 @@ impl OperationHandler for ValidateCodeOperation {
 
         // Extract code/system/display
         let (code, system, display) = if let Some(ref coding) = validate_params.coding {
-            Self::extract_from_coding(coding)
+            extract_from_coding(coding)
         } else if let Some(ref cc) = validate_params.codeable_concept {
-            Self::extract_from_codeable_concept(cc)
+            extract_from_codeable_concept(cc)
         } else {
             (
                 validate_params.code.clone(),
@@ -1286,206 +970,6 @@ mod tests {
             validate_params.system,
             Some("http://example.org/codes".to_string())
         );
-    }
-
-    #[test]
-    fn test_validate_code_result_to_parameters() {
-        let result = ValidateCodeResult {
-            result: true,
-            message: None,
-            display: Some("Test Display".to_string()),
-        };
-
-        let params = result.to_parameters();
-        assert_eq!(params["resourceType"], "Parameters");
-
-        let parameters = params["parameter"].as_array().unwrap();
-        assert!(
-            parameters
-                .iter()
-                .any(|p| { p["name"] == "result" && p["valueBoolean"] == true })
-        );
-        assert!(
-            parameters
-                .iter()
-                .any(|p| { p["name"] == "display" && p["valueString"] == "Test Display" })
-        );
-    }
-
-    #[test]
-    fn test_extract_from_coding() {
-        let coding = json!({
-            "system": "http://example.org",
-            "code": "ABC",
-            "display": "ABC Display"
-        });
-
-        let (code, system, display) = ValidateCodeOperation::extract_from_coding(&coding);
-        assert_eq!(code, Some("ABC".to_string()));
-        assert_eq!(system, Some("http://example.org".to_string()));
-        assert_eq!(display, Some("ABC Display".to_string()));
-    }
-
-    #[test]
-    fn test_extract_from_codeable_concept() {
-        let cc = json!({
-            "coding": [
-                {
-                    "system": "http://example.org",
-                    "code": "XYZ",
-                    "display": "XYZ Display"
-                }
-            ],
-            "text": "XYZ Text"
-        });
-
-        let (code, system, display) = ValidateCodeOperation::extract_from_codeable_concept(&cc);
-        assert_eq!(code, Some("XYZ".to_string()));
-        assert_eq!(system, Some("http://example.org".to_string()));
-        assert_eq!(display, Some("XYZ Display".to_string()));
-    }
-
-    #[test]
-    fn test_find_concept_in_hierarchy() {
-        let op = ValidateCodeOperation::new();
-        let concepts: Vec<Value> = vec![
-            json!({
-                "code": "A",
-                "display": "Code A",
-                "concept": [
-                    {
-                        "code": "A1",
-                        "display": "Code A1"
-                    },
-                    {
-                        "code": "A2",
-                        "display": "Code A2"
-                    }
-                ]
-            }),
-            json!({
-                "code": "B",
-                "display": "Code B"
-            }),
-        ];
-
-        // Find top-level code
-        let found = op.find_concept_in_hierarchy(&concepts, "A");
-        assert!(found.is_some());
-        assert_eq!(found.unwrap()["display"], "Code A");
-
-        // Find nested code
-        let found = op.find_concept_in_hierarchy(&concepts, "A1");
-        assert!(found.is_some());
-        assert_eq!(found.unwrap()["display"], "Code A1");
-
-        // Not found
-        let found = op.find_concept_in_hierarchy(&concepts, "Z");
-        assert!(found.is_none());
-    }
-
-    #[test]
-    fn test_infer_system_from_valueset_single_system() {
-        let op = ValidateCodeOperation::new();
-
-        // ValueSet with single system in compose
-        let valueset = json!({
-            "resourceType": "ValueSet",
-            "compose": {
-                "include": [{
-                    "system": "http://example.org/codes"
-                }]
-            }
-        });
-
-        let system = op.infer_system_from_valueset(&valueset);
-        assert_eq!(system, Some("http://example.org/codes".to_string()));
-    }
-
-    #[test]
-    fn test_infer_system_from_valueset_multiple_systems() {
-        let op = ValidateCodeOperation::new();
-
-        // ValueSet with multiple systems - cannot infer
-        let valueset = json!({
-            "resourceType": "ValueSet",
-            "compose": {
-                "include": [
-                    {"system": "http://example.org/codes1"},
-                    {"system": "http://example.org/codes2"}
-                ]
-            }
-        });
-
-        let system = op.infer_system_from_valueset(&valueset);
-        assert!(system.is_none());
-    }
-
-    #[test]
-    fn test_infer_system_from_valueset_expansion() {
-        let op = ValidateCodeOperation::new();
-
-        // ValueSet with expansion
-        let valueset = json!({
-            "resourceType": "ValueSet",
-            "expansion": {
-                "contains": [
-                    {"system": "http://example.org/codes", "code": "A"},
-                    {"system": "http://example.org/codes", "code": "B"}
-                ]
-            }
-        });
-
-        let system = op.infer_system_from_valueset(&valueset);
-        assert_eq!(system, Some("http://example.org/codes".to_string()));
-    }
-
-    #[test]
-    fn test_is_abstract_concept_boolean_property() {
-        // Abstract concept with boolean property
-        let concept = json!({
-            "code": "A",
-            "display": "Abstract Code A",
-            "abstract": true
-        });
-
-        assert!(ValidateCodeOperation::is_abstract_concept(&concept));
-
-        // Non-abstract concept
-        let concept = json!({
-            "code": "B",
-            "display": "Concrete Code B",
-            "abstract": false
-        });
-
-        assert!(!ValidateCodeOperation::is_abstract_concept(&concept));
-    }
-
-    #[test]
-    fn test_is_abstract_concept_property_array() {
-        // Abstract concept with property array
-        let concept = json!({
-            "code": "A",
-            "display": "Abstract Code A",
-            "property": [{
-                "code": "notSelectable",
-                "valueBoolean": true
-            }]
-        });
-
-        assert!(ValidateCodeOperation::is_abstract_concept(&concept));
-
-        // Non-abstract with property array
-        let concept = json!({
-            "code": "B",
-            "display": "Concrete Code B",
-            "property": [{
-                "code": "notSelectable",
-                "valueBoolean": false
-            }]
-        });
-
-        assert!(!ValidateCodeOperation::is_abstract_concept(&concept));
     }
 
     #[test]

@@ -14,15 +14,15 @@ use tokio::fs;
 use uuid::Uuid;
 
 use super::NDJSON_CONTENT_TYPE;
-use crate::config::BulkSpecVersion;
+use crate::BulkSpecVersion;
 
 /// Canonical of the logical model STU 4 manifests declare in `manifestType`.
-pub(crate) const BULK_DATA_MANIFEST: &str =
+pub const BULK_DATA_MANIFEST: &str =
     "http://hl7.org/fhir/uv/bulkdata/StructureDefinition/BulkDataManifest";
 
 /// Fields every page of one manifest shares.
 #[derive(Debug, Clone)]
-pub(crate) struct ManifestHeader {
+pub struct ManifestHeader {
     pub spec: BulkSpecVersion,
     pub transaction_time: DateTime<Utc>,
     pub request: String,
@@ -32,7 +32,7 @@ pub(crate) struct ManifestHeader {
 
 /// One file of a manifest.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ManifestFile {
+pub struct ManifestFile {
     /// Absent for files organized by a resource type, which hold many types.
     pub resource_type: Option<String>,
     pub url: String,
@@ -44,7 +44,7 @@ pub(crate) struct ManifestFile {
 
 impl ManifestFile {
     /// The file as a manifest array item. `fileSize` and `countSeverity` exist from STU 4 on.
-    pub(crate) fn item(&self, spec: BulkSpecVersion) -> Value {
+    pub fn item(&self, spec: BulkSpecVersion) -> Value {
         let mut item = Map::new();
         if let Some(resource_type) = &self.resource_type {
             item.insert("type".into(), json!(resource_type));
@@ -69,7 +69,7 @@ impl ManifestFile {
 impl ManifestHeader {
     /// One manifest document. STU 3 requires `request` and `error`; STU 4 has
     /// neither, and carries the messages in `outcome`.
-    pub(crate) fn document(
+    pub fn document(
         &self,
         output: &[ManifestFile],
         deleted: &[ManifestFile],
@@ -136,7 +136,7 @@ async fn write_page(dir: &Path, page: usize, document: &Value) -> Result<(), Str
 }
 
 /// Writes manifest pages while an export runs.
-pub(crate) struct ManifestPages {
+pub struct ManifestPages {
     dir: PathBuf,
     header: ManifestHeader,
     per_page: usize,
@@ -148,7 +148,7 @@ pub(crate) struct ManifestPages {
 }
 
 impl ManifestPages {
-    pub(crate) async fn new(
+    pub async fn new(
         export_path: &str,
         job_id: Uuid,
         header: ManifestHeader,
@@ -176,7 +176,7 @@ impl ManifestPages {
         })
     }
 
-    pub(crate) async fn add(&mut self, file: ManifestFile) -> Result<(), String> {
+    pub async fn add(&mut self, file: ManifestFile) -> Result<(), String> {
         self.pending.push(file);
         if self.pending.len() >= self.per_page {
             self.publish(&[], &[]).await?;
@@ -206,7 +206,7 @@ impl ManifestPages {
     }
 
     /// Publishes what is left and returns the first page, the job's result.
-    pub(crate) async fn finish(
+    pub async fn finish(
         mut self,
         deleted: &[ManifestFile],
         outcome: &[ManifestFile],
@@ -230,12 +230,12 @@ async fn read_page_at(dir: &Path, page: usize) -> Option<Value> {
 }
 
 /// A published page, `None` when it does not exist (yet).
-pub(crate) async fn read_page(export_path: &str, job_id: Uuid, page: usize) -> Option<Value> {
+pub async fn read_page(export_path: &str, job_id: Uuid, page: usize) -> Option<Value> {
     read_page_at(&pages_dir(export_path, job_id), page).await
 }
 
 /// Files a client may already hold a link to, across every published page.
-pub(crate) async fn published_urls(export_path: &str, job_id: Uuid) -> HashSet<String> {
+pub async fn published_urls(export_path: &str, job_id: Uuid) -> HashSet<String> {
     let dir = pages_dir(export_path, job_id);
     let mut urls = HashSet::new();
     let mut page = 1;
@@ -247,7 +247,7 @@ pub(crate) async fn published_urls(export_path: &str, job_id: Uuid) -> HashSet<S
 }
 
 /// Every file a manifest document lists.
-pub(crate) fn file_urls(document: &Value) -> impl Iterator<Item = &str> {
+pub fn file_urls(document: &Value) -> impl Iterator<Item = &str> {
     ["output", "error", "outcome", "deleted"]
         .into_iter()
         .filter_map(|field| document[field].as_array())

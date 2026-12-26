@@ -56,6 +56,10 @@ check-crate package *args:
 test-crate package *args:
     OCTOFHIR_EMBED_GIT_INFO=0 cargo test --locked --profile dev-fast --lib -p {{quote(package)}} {{args}}
 
+# Rerun one workspace crate's unit tests when its sources or manifests change.
+watch-crate package:
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo watch -w {{quote("crates/" + package)}} -w Cargo.toml -w Cargo.lock -- cargo test --locked --profile dev-fast --lib -p {{quote(package)}}
+
 # Run server unit tests, optionally filtered by name.
 test-api filter="":
     OCTOFHIR_EMBED_GIT_INFO=0 cargo test {{api_flags}} --lib {{quote(filter)}}

@@ -4376,6 +4376,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "octofhir-bulk"
+version = "0.0.10"
+dependencies = [
+ "chrono",
+ "dashmap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "octofhir-canonical-core"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4722,6 +4735,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "octofhir-graph"
+version = "0.0.10"
+dependencies = [
+ "octofhir-core",
+ "octofhir-fhirpath",
+ "octofhir-storage",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "octofhir-graphql"
 version = "0.0.10"
 dependencies = [
@@ -4760,6 +4785,15 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "octofhir-measure"
+version = "0.0.10"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -4886,6 +4920,7 @@ dependencies = [
  "octofhir-api",
  "octofhir-auth",
  "octofhir-auth-postgres",
+ "octofhir-bulk",
  "octofhir-canonical-core",
  "octofhir-config",
  "octofhir-core",
@@ -4894,8 +4929,10 @@ dependencies = [
  "octofhir-fhir-model",
  "octofhir-fhirpath",
  "octofhir-fhirschema",
+ "octofhir-graph",
  "octofhir-graphql",
  "octofhir-hl7v2",
+ "octofhir-measure",
  "octofhir-notebook",
  "octofhir-notifications",
  "octofhir-promql",
@@ -4903,6 +4940,7 @@ dependencies = [
  "octofhir-sof",
  "octofhir-sof-output",
  "octofhir-storage",
+ "octofhir-terminology-ops",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -5000,6 +5038,15 @@ dependencies = [
  "time",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "octofhir-terminology-ops"
+version = "0.0.10"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

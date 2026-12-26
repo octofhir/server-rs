@@ -6,9 +6,9 @@
 //! component whose improvement notation differs from the composite's has its numerator
 //! reversed, or its score turned into one minus the score.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::super::OperationError;
+use super::{Evaluated, Group, MeasureError, ReportContext, contained_lists, resource_based};
 use super::{Memberships, OBSERVATION, Scoring, Tally, classify};
 
 const INITIAL: usize = 0;
@@ -31,7 +31,7 @@ const LINEAR_POPULATIONS: [&str; 3] = ["initial-population", "measure-population
 
 /// `Measure.compositeScoring`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Method {
+pub enum Method {
     AllOrNothing,
     Opportunity,
     Linear,
@@ -47,7 +47,7 @@ fn code(concept: &Value) -> Option<&str> {
 
 impl Method {
     /// The method of a composite measure, `None` for any other measure.
-    pub(super) fn of(measure: &Value) -> Result<Option<Self>, OperationError> {
+    pub fn of(measure: &Value) -> Result<Option<Self>, MeasureError> {
         if code(&measure["scoring"]) != Some("composite") {
             return Ok(None);
         }
@@ -56,10 +56,10 @@ impl Method {
             Some("opportunity") => Ok(Some(Self::Opportunity)),
             Some("linear") => Ok(Some(Self::Linear)),
             Some("weighted") => Ok(Some(Self::Weighted)),
-            Some(other) => Err(OperationError::NotSupported(format!(
+            Some(other) => Err(MeasureError::NotSupported(format!(
                 "Composite scoring {other} is not supported"
             ))),
-            None => Err(OperationError::InvalidParameters(
+            None => Err(MeasureError::InvalidParameters(
                 "A composite Measure needs compositeScoring".into(),
             )),
         }
@@ -68,10 +68,10 @@ impl Method {
 
 /// A `composed-of` entry of `Measure.relatedArtifact`.
 #[derive(Debug, PartialEq)]
-pub(super) struct ComponentRef<'m> {
-    pub(super) canonical: &'m str,
-    pub(super) group_id: Option<&'m str>,
-    pub(super) weight: f64,
+pub struct ComponentRef<'m> {
+    pub canonical: &'m str,
+    group_id: Option<&'m str>,
+    weight: f64,
 }
 
 fn extension<'a>(artifact: &'a Value, name: &str) -> Option<&'a Value> {
@@ -82,7 +82,7 @@ fn extension<'a>(artifact: &'a Value, name: &str) -> Option<&'a Value> {
     })
 }
 
-pub(super) fn components(measure: &Value) -> Result<Vec<ComponentRef<'_>>, OperationError> {
+pub fn components(measure: &Value) -> Result<Vec<ComponentRef<'_>>, MeasureError> {
     let components: Vec<ComponentRef<'_>> = measure["relatedArtifact"]
         .as_array()
         .into_iter()
@@ -91,7 +91,7 @@ pub(super) fn components(measure: &Value) -> Result<Vec<ComponentRef<'_>>, Opera
         .map(|artifact| {
             Ok(ComponentRef {
                 canonical: artifact["resource"].as_str().ok_or_else(|| {
-                    OperationError::InvalidParameters(
+                    MeasureError::InvalidParameters(
                         "A composed-of relatedArtifact has no resource".into(),
                     )
                 })?,
@@ -102,9 +102,9 @@ pub(super) fn components(measure: &Value) -> Result<Vec<ComponentRef<'_>>, Opera
                     .unwrap_or(1.0),
             })
         })
-        .collect::<Result<_, OperationError>>()?;
+        .collect::<Result<_, MeasureError>>()?;
     if components.is_empty() {
-        return Err(OperationError::InvalidParameters(
+        return Err(MeasureError::InvalidParameters(
             "A composite Measure needs composed-of relatedArtifacts".into(),
         ));
     }
@@ -112,10 +112,10 @@ pub(super) fn components(measure: &Value) -> Result<Vec<ComponentRef<'_>>, Opera
 }
 
 /// The group of a component measure a composite refers to, and its index.
-pub(super) fn component_group<'m>(
+fn component_group<'m>(
     measure: &'m Value,
     group_id: Option<&str>,
-) -> Result<(usize, &'m Value), OperationError> {
+) -> Result<(usize, &'m Value), MeasureError> {
     let groups = measure["group"].as_array().map_or(&[][..], Vec::as_slice);
     match (group_id, groups) {
         (Some(id), _) => groups
@@ -123,28 +123,28 @@ pub(super) fn component_group<'m>(
             .enumerate()
             .find(|(_, group)| group["id"] == id || group["linkId"] == id)
             .ok_or_else(|| {
-                OperationError::InvalidParameters(format!("A component has no group {id}"))
+                MeasureError::InvalidParameters(format!("A component has no group {id}"))
             }),
         (None, [group]) => Ok((0, group)),
-        (None, _) => Err(OperationError::InvalidParameters(
+        (None, _) => Err(MeasureError::InvalidParameters(
             "A component with several groups needs cqfm-groupId".into(),
         )),
     }
 }
 
 /// Whether a measure counts a decrease as the improvement: from the group or the Measure.
-pub(super) fn decreasing(measure: &Value, group: &Value) -> bool {
+fn decreasing(measure: &Value, group: &Value) -> bool {
     code(&group["improvementNotation"]).or_else(|| code(&measure["improvementNotation"]))
         == Some("decrease")
 }
 
 /// One evaluated component: where each subject fell.
 #[derive(Debug)]
-pub(super) struct Component {
-    pub(super) memberships: Vec<Memberships>,
-    pub(super) weight: f64,
+pub struct Component {
+    memberships: Vec<Memberships>,
+    weight: f64,
     /// Its improvement notation differs from the composite's.
-    pub(super) reversed: bool,
+    reversed: bool,
 }
 
 impl Component {
@@ -175,11 +175,11 @@ impl Component {
 
 /// What a composite's report holds.
 #[derive(Debug)]
-pub(super) struct Outcome {
-    pub(super) tally: Tally,
-    pub(super) used: &'static [&'static str],
-    pub(super) observations: usize,
-    pub(super) score: Option<f64>,
+pub struct Outcome {
+    tally: Tally,
+    used: &'static [&'static str],
+    observations: usize,
+    score: Option<f64>,
 }
 
 /// Each population is the union over the components, and the numerator holds those in the
@@ -291,7 +291,7 @@ fn weighted(components: &[Component]) -> Outcome {
     }
 }
 
-pub(super) fn evaluate(method: Method, components: &[Component], subjects: &[String]) -> Outcome {
+pub fn evaluate(method: Method, components: &[Component], subjects: &[String]) -> Outcome {
     match method {
         Method::AllOrNothing => all_or_nothing(components, subjects),
         Method::Opportunity => opportunity(components, subjects),
@@ -300,10 +300,72 @@ pub(super) fn evaluate(method: Method, components: &[Component], subjects: &[Str
     }
 }
 
+/// A component validated before any of its subjects are evaluated.
+pub struct ComponentPlan<'m> {
+    group: Group<'m>,
+    weight: f64,
+    reversed: bool,
+}
+
+impl ComponentRef<'_> {
+    pub fn prepare<'m>(
+        &self,
+        composite: &Value,
+        component: &'m Value,
+    ) -> Result<ComponentPlan<'m>, MeasureError> {
+        let (index, group) = component_group(component, self.group_id)?;
+        if Scoring::of(component, group)? != Scoring::Proportion || resource_based(component, group)
+        {
+            return Err(MeasureError::NotSupported(format!(
+                "Component {} is not a subject-based proportion",
+                self.canonical
+            )));
+        }
+        Ok(ComponentPlan {
+            group: Group::parse(index, group)?,
+            weight: self.weight,
+            reversed: decreasing(component, group) != decreasing(composite, &Value::Null),
+        })
+    }
+}
+
+impl ComponentPlan<'_> {
+    pub fn classify(&self, evaluated: &Evaluated) -> Component {
+        Component {
+            memberships: evaluated
+                .iter()
+                .flatten()
+                .map(|defines| self.group.subject_member(Scoring::Proportion, defines).0)
+                .collect(),
+            weight: self.weight,
+            reversed: self.reversed,
+        }
+    }
+}
+
+impl Outcome {
+    pub fn report(&self, context: &ReportContext<'_>) -> Value {
+        let subject_list = context.subject_list;
+        let prefix = "group-0";
+        let list = subject_list.then_some(prefix);
+        let mut group = json!({});
+        if !self.used.is_empty() {
+            group["population"] = json!(self.tally.populations(self.used, list, self.observations));
+        }
+        if let Some(score) = self.score {
+            group[context.score_element] = json!({"value": score});
+        }
+        let mut report = context.report(vec![group]);
+        if subject_list && !self.used.is_empty() {
+            report["contained"] =
+                json!(contained_lists(prefix, self.used, &self.tally, context.now));
+        }
+        report
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     /// Subjects as `(in the denominator, in the numerator)`.

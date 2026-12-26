@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use super::super::OperationError;
+use super::MeasureError;
 
 const EXTENSION: &str =
     "http://hl7.org/fhir/5.0/StructureDefinition/extension-MeasureReport.supplementalData";
@@ -23,14 +23,14 @@ pub(super) struct Supplemental<'m> {
 }
 
 impl<'m> Supplemental<'m> {
-    pub(super) fn parse(measure: &'m Value) -> Result<Vec<Self>, OperationError> {
+    pub(super) fn parse(measure: &'m Value) -> Result<Vec<Self>, MeasureError> {
         measure["supplementalData"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|element| {
                 let define = element["criteria"]["expression"].as_str().ok_or_else(|| {
-                    OperationError::InvalidParameters(
+                    MeasureError::InvalidParameters(
                         "A supplementalData element has no expression".into(),
                     )
                 })?;
@@ -46,9 +46,9 @@ impl<'m> Supplemental<'m> {
     fn values<'d>(
         &self,
         defines: &'d IndexMap<String, Value>,
-    ) -> Result<Vec<&'d Value>, OperationError> {
+    ) -> Result<Vec<&'d Value>, MeasureError> {
         match defines.get(self.define) {
-            None => Err(OperationError::InvalidParameters(format!(
+            None => Err(MeasureError::InvalidParameters(format!(
                 "Supplemental data {} is not defined in the library",
                 self.define
             ))),
@@ -121,7 +121,7 @@ fn concept(value: &Value) -> Value {
 pub(super) fn individual(
     elements: &[Supplemental<'_>],
     defines: &IndexMap<String, Value>,
-) -> Result<Reported, OperationError> {
+) -> Result<Reported, MeasureError> {
     let mut reported = Reported::default();
     for (index, element) in elements.iter().enumerate() {
         for (position, value) in element.values(defines)?.into_iter().enumerate() {
@@ -147,7 +147,7 @@ pub(super) fn individual(
 pub(super) fn summary<'d>(
     elements: &[Supplemental<'_>],
     members: impl Iterator<Item = &'d IndexMap<String, Value>>,
-) -> Result<Reported, OperationError> {
+) -> Result<Reported, MeasureError> {
     let mut counts: Vec<BTreeMap<String, (&Value, i64)>> = vec![BTreeMap::new(); elements.len()];
     for defines in members {
         for (element, by_value) in elements.iter().zip(&mut counts) {
@@ -243,7 +243,7 @@ mod tests {
         let defines = IndexMap::from([("SDE Sex".to_owned(), json!("female"))]);
         assert!(matches!(
             individual(&elements, &defines),
-            Err(OperationError::InvalidParameters(_))
+            Err(MeasureError::InvalidParameters(_))
         ));
     }
 

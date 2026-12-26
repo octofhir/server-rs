@@ -32,6 +32,10 @@ clap = { workspace = true }
 dotenvy = { workspace = true }
 
 # Local dependencies
+octofhir-terminology-ops = { path = "../octofhir-terminology-ops" }
+octofhir-graph = { path = "../octofhir-graph" }
+octofhir-measure = { path = "../octofhir-measure" }
+octofhir-bulk = { path = "../octofhir-bulk" }
 octofhir-core = { path = "../octofhir-core", features = ["events"] }
 octofhir-config = { path = "../octofhir-config" }
 octofhir-db-postgres = { path = "../octofhir-db-postgres" }
