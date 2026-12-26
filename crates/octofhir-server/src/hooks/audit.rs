@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use octofhir_core::events::{HookError, ResourceEvent, ResourceEventType, ResourceHook};
-use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::audit::{AuditAction, AuditEventBuilder, AuditOutcome, AuditService};
@@ -27,7 +26,6 @@ use crate::audit::{AuditAction, AuditEventBuilder, AuditOutcome, AuditService};
 /// ```
 pub struct AsyncAuditHook {
     audit_service: Arc<AuditService>,
-    queue: Option<mpsc::Sender<serde_json::Value>>,
 }
 
 impl AsyncAuditHook {
@@ -37,37 +35,7 @@ impl AsyncAuditHook {
     ///
     /// * `audit_service` - The audit service for creating audit events
     pub fn new(audit_service: Arc<AuditService>) -> Self {
-        Self {
-            audit_service,
-            queue: None,
-        }
-    }
-
-    /// Drain only events already available. No timer delays isolated writes.
-    pub(crate) fn with_worker(mut self, runtime: &crate::lifecycle::BackgroundRuntime) -> Self {
-        const BATCH: usize = 64;
-        let (sender, mut receiver) = mpsc::channel(1024);
-        let service = self.audit_service.clone();
-        let stop = runtime.cancellation.clone();
-        runtime.spawn_tracked(async move {
-            let mut events = Vec::with_capacity(BATCH);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled(), if !receiver.is_closed() => {
-                        receiver.close();
-                        continue;
-                    }
-                    count = receiver.recv_many(&mut events, BATCH) => {
-                        if count == 0 { break; }
-                    }
-                }
-                service.store_hook_events(&events).await;
-                events.clear();
-            }
-        });
-        self.queue = Some(sender);
-        self
+        Self { audit_service }
     }
 }
 
@@ -108,18 +76,7 @@ impl ResourceHook for AsyncAuditHook {
                 None,
             );
 
-        let event_body = audit_builder.build();
-        // The dispatcher already runs each hook in a separate task. A full
-        // or closed queue falls back to that task instead of losing an event.
-        if let Some(queue) = &self.queue {
-            if let Err(error) = queue.try_send(event_body) {
-                self.audit_service
-                    .store_hook_events(&[error.into_inner()])
-                    .await;
-            }
-        } else {
-            self.audit_service.store_hook_events(&[event_body]).await;
-        }
+        self.audit_service.enqueue(audit_builder.build()).await;
 
         debug!(
             resource_type = %event.resource_type,
@@ -165,14 +122,13 @@ mod tests {
             .create_resource_schema("AuditEvent")
             .await
             .unwrap();
-        let service = Arc::new(AuditService::new(
+        let runtime = crate::lifecycle::BackgroundRuntime::default();
+        let service = AuditService::new(
             Arc::new(PostgresStorage::from_pool(pool.clone())),
             true,
             Default::default(),
-        ));
-        let runtime = crate::lifecycle::BackgroundRuntime::default();
-        let hook = AsyncAuditHook::new(service).with_worker(&runtime);
-        let queue = hook.queue.as_ref().unwrap();
+        )
+        .with_worker(&runtime);
         // The current-thread runtime cannot run the worker until we yield.
         // The first group fails on a duplicate, the next must still commit.
         for i in 0..=70 {
@@ -180,7 +136,7 @@ mod tests {
                 .system()
                 .build();
             body["id"] = format!("audit-{}", i.max(1)).into();
-            queue.try_send(body).unwrap();
+            service.enqueue(body).await;
         }
         runtime.stop();
         tokio::time::timeout(std::time::Duration::from_secs(10), runtime.wait())

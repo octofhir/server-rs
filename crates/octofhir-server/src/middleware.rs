@@ -1752,31 +1752,18 @@ pub async fn audit_middleware(
                     }
                 });
             } else {
-                // Log FHIR operation
-                let resource_type_owned = resource_type.unwrap_or_default();
-                let resource_id_owned = resource_id.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = audit_service
-                        .log_fhir_operation(
-                            action,
-                            outcome,
-                            &resource_type_owned,
-                            resource_id_owned.as_deref(),
-                            None,
-                            actor.as_ref(),
-                            &source,
-                            request_id.as_deref(),
-                            session_id.as_deref(),
-                        )
-                        .await
-                    {
-                        tracing::debug!(
-                            error = %e,
-                            resource_type = %resource_type_owned,
-                            "Failed to log FHIR audit event"
-                        );
-                    }
-                });
+                let event = crate::audit::AuditService::fhir_event(
+                    action,
+                    outcome,
+                    resource_type.as_deref().unwrap_or_default(),
+                    resource_id.as_deref(),
+                    None,
+                    actor.as_ref(),
+                    &source,
+                    request_id.as_deref(),
+                    session_id.as_deref(),
+                );
+                audit_service.enqueue(event.build()).await;
             }
         }
     }

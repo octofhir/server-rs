@@ -108,6 +108,20 @@ curl -X POST http://localhost:8888/auth/token \
 Configuration lives in `octofhir.toml`; point `OCTOFHIR_CONFIG` at another file, or override any
 key with `OCTOFHIR__SECTION__KEY` environment variables.
 
+### Grouping concurrent writes
+
+Set `OCTOFHIR__SERVER__GROUPED_WRITE_TYPES=Patient,Observation` to let concurrent
+unconditional REST writes of the same type and operation share a PostgreSQL commit.
+The default is empty. Enable this only if clients can accept a shared version ID
+across different resources in a group. Writes that require a transactional
+authorization check or an `If-Match` precondition stay on their existing paths.
+This setting does not change transaction Bundles or `$import`.
+
+Each worker drains up to 64 waiting requests without a timer. A full queue falls
+back to independent writes. Each successful response waits for the commit.
+Measure throughput and tail latency at the expected concurrency before enabling
+this on a busy server.
+
 ## Development
 
 ```bash

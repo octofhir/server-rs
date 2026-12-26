@@ -3739,7 +3739,17 @@ async fn native_import_grants_and_metadata(
         .respond_with(ResponseTemplate::new(200).set_body_string(format!("{anonymous}\n")))
         .mount(&source)
         .await;
+    // One schema error rolls back its valid sibling, even with parallel parsing.
+    let valid = json!({"resourceType":"Patient","active":true,"id":format!("valid-{prefix}")});
+    let invalid =
+        json!({"resourceType":"Patient","active":"not-a-boolean","id":format!("bad-{prefix}")});
+    Mock::given(method("GET"))
+        .and(path("/invalid"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!("{valid}\n{invalid}\n")))
+        .mount(&source)
+        .await;
     for (path, credential, expected_created, expected_errors) in [
+        ("invalid", update, 0, 2),
         ("put", create, 0, 1), // A supplied id invokes update, never a create scope bypass.
         ("put", update, 1, 0), // u without r/s supports update-as-create.
         ("post", create, 1, 0), // c without r/s supports a server-assigned id.
@@ -3811,6 +3821,31 @@ async fn native_import_grants_and_metadata(
             .unwrap();
         assert_eq!(result["total_created"], expected_created, "{result}");
         assert_eq!(result["total_errors"], expected_errors, "{result}");
+        if path == "invalid" {
+            for (line, patient) in [
+                valid["id"].as_str().unwrap(),
+                invalid["id"].as_str().unwrap(),
+            ]
+            .iter()
+            .enumerate()
+            {
+                assert_eq!(result["errors"][line]["line"], line + 1);
+                assert_eq!(
+                    result["errors"][line]["error"]["issue"][0]["code"], "invalid",
+                    "{result}"
+                );
+                assert_eq!(
+                    client
+                        .get(format!("{fhir}/Patient/{patient}"))
+                        .bearer_auth(read)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
         if path == "put" && expected_created == 0 {
             assert_eq!(
                 client

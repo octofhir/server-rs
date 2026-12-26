@@ -285,6 +285,10 @@ pub struct ServerConfig {
     /// Overlap independent, unconditional creates in FHIR batch requests.
     #[serde(default)]
     pub parallel_batch_creates: bool,
+    /// Opt-in resource types for grouping unconditional direct writes.
+    /// Each group shares a transaction revision. Empty keeps independent commits.
+    #[serde(default)]
+    pub grouped_write_types: Vec<String>,
     /// Maximum identities per predicate when solving a dependent reference graph.
     #[serde(default = "default_conditional_reference_candidates")]
     pub max_conditional_reference_candidates: usize,
@@ -351,6 +355,7 @@ impl Default for ServerConfig {
             write_timeout_ms: default_write_timeout_ms(),
             bundle_timeout_ms: default_bundle_timeout_ms(),
             parallel_batch_creates: false,
+            grouped_write_types: Vec::new(),
             max_conditional_reference_candidates: default_conditional_reference_candidates(),
             max_conditional_reference_assignments: default_conditional_reference_assignments(),
             max_conditional_reference_total_candidates:
@@ -2071,6 +2076,7 @@ pub mod loader {
                 .separator("__")
                 .list_separator(",")
                 .with_list_parse_key("packages.load")
+                .with_list_parse_key("server.grouped_write_types")
                 .with_list_parse_key("search.indexed_params")
                 .with_list_parse_key("search.ucum_indexed_params")
                 .with_list_parse_key("storage.postgres.document_gin_resource_types"),

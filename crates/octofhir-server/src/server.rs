@@ -128,6 +128,7 @@ pub struct AppStateInner {
     pub db_pool: Arc<sqlx_postgres::PgPool>,
     /// Separate bounded sessions for DICOM import locks, outside the FHIR pool.
     pub(crate) dicom_lock_pool: sqlx_postgres::PgPool,
+    pub(crate) write_groups: crate::write::group::Groups,
     pub(crate) batch_create_slots: Option<Semaphore>,
     pub(crate) dicom_streams: Arc<tokio::sync::Semaphore>,
     pub(crate) dicom_watch_pool: sqlx_postgres::PgPool,
@@ -1611,11 +1612,10 @@ async fn build_app_with_runtime(
     };
 
     // Initialize audit service
-    let audit_service = Arc::new(AuditService::new(
-        storage.clone(),
-        cfg.audit.enabled,
-        cfg.audit.clone(),
-    ));
+    let audit_service = Arc::new(
+        AuditService::new(storage.clone(), cfg.audit.enabled, cfg.audit.clone())
+            .with_worker(&background),
+    );
     if cfg.audit.enabled {
         tracing::info!(
             log_fhir = cfg.audit.log_fhir_operations,
@@ -1781,7 +1781,7 @@ async fn build_app_with_runtime(
 
     // AsyncAuditHook: logs resource changes asynchronously as FHIR AuditEvents
     if audit_service.is_enabled() {
-        let audit_hook = AsyncAuditHook::new(audit_service.clone()).with_worker(&background);
+        let audit_hook = AsyncAuditHook::new(audit_service.clone());
         hook_registry.register_resource(Arc::new(audit_hook)).await;
         tracing::debug!("Async audit hook registered");
     }
@@ -2027,6 +2027,11 @@ async fn build_app_with_runtime(
     // Create AppState wrapped in Arc for cheap cloning across all middleware/handlers
     // This is a single Arc::clone per request instead of cloning 25+ individual fields
     let state = AppState(Arc::new(AppStateInner {
+        write_groups: crate::write::group::Groups::start(
+            &cfg.server.grouped_write_types,
+            &storage,
+            &background,
+        ),
         storage,
         search_config,
         fhir_version: fhir_version_key.to_string(),

@@ -1463,7 +1463,11 @@ pub(crate) async fn create_resource_with_object(
             }
         } else if fast_path && local_references.versions.is_empty() {
             check_references_exist(&state, &payload, &local_references).await?;
-            match state.storage.create_raw(&payload).await {
+            match state
+                .write_groups
+                .store(&state.storage, &resource_type, &payload, false)
+                .await
+            {
                 Ok(stored) => (stored, true),
                 Err(error) => return Err(map_storage_error(error)),
             }
@@ -2509,11 +2513,18 @@ pub async fn update_resource(
     // the id does not exist yet (PUT-as-create).
     let (stored, created) = if authorization.is_none() && local_references.versions.is_empty() {
         check_references_exist(&state, &payload, &local_references).await?;
-        match state
-            .storage
-            .update_raw(&payload, if_match.as_deref())
-            .await
-        {
+        let update = if if_match.is_some() {
+            state
+                .storage
+                .update_raw(&payload, if_match.as_deref())
+                .await
+        } else {
+            state
+                .write_groups
+                .store(&state.storage, &resource_type, &payload, true)
+                .await
+        };
+        match update {
             Ok(stored) => (stored, false),
             Err(octofhir_storage::StorageError::NotFound { .. }) if if_match.is_none() => {
                 match state.storage.create_raw(&payload).await {
@@ -2846,8 +2857,8 @@ pub async fn delete_resource(
     // the snapshot-returning path.
     if authorization.is_none() && if_match.is_none() && resource_type != "SearchParameter" {
         state
-            .storage
-            .delete(&resource_type, &id)
+            .write_groups
+            .delete(&state.storage, &resource_type, &id)
             .await
             .map_err(map_storage_error)?;
         if let Some(cache) = &state.resource_cache {

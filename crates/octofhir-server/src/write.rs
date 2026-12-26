@@ -1,6 +1,8 @@
 //! Atomic primary writes and speculative write validation share the same locks,
 //! trusted grants, policies, version conditions and reference integrity checks.
 
+pub(crate) mod group;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -92,14 +94,18 @@ impl WriteResult {
         let stored = self
             .stored
             .expect("create/update returns a stored resource");
-        RawStoredResource {
-            resource_json: stored.resource.to_string(),
-            id: stored.id,
-            version_id: stored.version_id,
-            resource_type: stored.resource_type,
-            created_at: stored.created_at,
-            last_updated: stored.last_updated,
-        }
+        into_raw(stored)
+    }
+}
+
+fn into_raw(stored: StoredResource) -> RawStoredResource {
+    RawStoredResource {
+        resource_json: stored.resource.to_string(),
+        id: stored.id,
+        version_id: stored.version_id,
+        resource_type: stored.resource_type,
+        created_at: stored.created_at,
+        last_updated: stored.last_updated,
     }
 }
 

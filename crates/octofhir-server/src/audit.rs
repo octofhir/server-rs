@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use time::OffsetDateTime;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::config::AuditConfig;
@@ -444,9 +445,12 @@ impl AuditEventBuilder {
             "action": self.action.to_action_code(),
             "recorded": now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
             "outcome": self.outcome.to_code(),
-            "agent": agents,
-            "source": source
+            "agent": null,
+            "source": null
         });
+
+        event["agent"] = Value::Array(agents);
+        event["source"] = source;
 
         // Add outcome description if present
         if let Some(desc) = &self.outcome_desc {
@@ -455,7 +459,7 @@ impl AuditEventBuilder {
 
         // Add entities if present
         if !entities.is_empty() {
-            event["entity"] = json!(entities);
+            event["entity"] = Value::Array(entities);
         }
 
         // Add extension for source details (IP, user agent)
@@ -497,7 +501,7 @@ impl AuditEventBuilder {
         }
 
         if !extensions.is_empty() {
-            event["extension"] = json!(extensions);
+            event["extension"] = Value::Array(extensions);
         }
 
         event
@@ -509,12 +513,17 @@ impl AuditEventBuilder {
 pub struct AuditService {
     storage: DynStorage,
     config: AuditConfig,
+    queue: Option<mpsc::Sender<Value>>,
 }
 
 impl AuditService {
     /// Create a new audit service
     pub fn new(storage: DynStorage, _enabled: bool, config: AuditConfig) -> Self {
-        Self { storage, config }
+        Self {
+            storage,
+            config,
+            queue: None,
+        }
     }
 
     /// Check if audit logging is enabled
@@ -577,9 +586,54 @@ impl AuditService {
         self.store_event(&builder.build()).await
     }
 
+    /// Drain only events already available. No timer delays isolated writes.
+    pub(crate) fn with_worker(mut self, runtime: &crate::lifecycle::BackgroundRuntime) -> Self {
+        const BATCH: usize = 64;
+        let (sender, mut receiver) = mpsc::channel(1024);
+        if !self.is_enabled() {
+            return self;
+        }
+        let service = self.clone();
+        let stop = runtime.cancellation.clone();
+        runtime.spawn_tracked(async move {
+            let mut events = Vec::with_capacity(BATCH);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled(), if !receiver.is_closed() => {
+                        receiver.close();
+                        continue;
+                    }
+                    count = receiver.recv_many(&mut events, BATCH) => {
+                        if count == 0 { break; }
+                    }
+                }
+                service.store_events(&events).await;
+                events.clear();
+            }
+        });
+        self.queue = Some(sender);
+        self
+    }
+
+    /// HTTP access records and committed resource changes are separate events.
+    /// Apply backpressure on overflow instead of spawning unbounded DB writes.
+    pub(crate) async fn enqueue(&self, event: Value) {
+        let event = if let Some(queue) = &self.queue {
+            match queue.try_send(event) {
+                Ok(()) => return,
+                Err(error) => error.into_inner(),
+            }
+        } else {
+            event
+        };
+        // No worker, queue full, or the worker is draining at shutdown.
+        let _ = self.store_event(&event).await;
+    }
+
     /// Use the evented storage transaction so subscribers see every audit row
     /// after commit. A rejected row must not discard its valid siblings.
-    pub(crate) async fn store_hook_events(&self, events: &[Value]) {
+    async fn store_events(&self, events: &[Value]) {
         if events.len() > 1 {
             let result = async {
                 let mut tx = self.storage.begin_transaction().await?;
@@ -642,6 +696,31 @@ impl AuditService {
             return Ok(());
         }
 
+        self.log(Self::fhir_event(
+            action,
+            outcome,
+            resource_type,
+            resource_id,
+            query,
+            actor,
+            source,
+            request_id,
+            session_id,
+        ))
+        .await
+    }
+
+    pub(crate) fn fhir_event(
+        action: AuditAction,
+        outcome: AuditOutcome,
+        resource_type: &str,
+        resource_id: Option<&str>,
+        query: Option<&str>,
+        actor: Option<&ActorType>,
+        source: &AuditSource,
+        request_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> AuditEventBuilder {
         let mut builder = AuditEventBuilder::new(action).outcome(outcome).entity(
             Some(resource_type.to_string()),
             resource_id.map(String::from),
@@ -677,7 +756,7 @@ impl AuditService {
             }
         }
 
-        self.log(builder).await
+        builder
     }
 
     /// Log an authentication event
