@@ -32,6 +32,8 @@ pub struct RestConsoleState {
     fhir_version: String,
     db_pool: Arc<PgPool>,
     storage: DynStorage,
+    graphql_enabled: bool,
+    sql_lsp_enabled: bool,
 }
 
 impl RestConsoleState {
@@ -48,19 +50,23 @@ impl RestConsoleState {
             fhir_version: fhir_version.into(),
             db_pool,
             storage,
+            graphql_enabled: cfg!(feature = "graphql"),
+            sql_lsp_enabled: cfg!(feature = "lsp"),
         }
     }
 }
 
 impl FromRef<AppState> for RestConsoleState {
     fn from_ref(state: &AppState) -> Self {
-        Self::new(
-            state.search_config.config().registry.clone(),
-            state.fhir_operations.clone(),
-            state.fhir_version.clone(),
-            state.db_pool.clone(),
-            state.storage.clone(),
-        )
+        Self {
+            registry: state.search_config.config().registry.clone(),
+            operation_registry: state.fhir_operations.clone(),
+            fhir_version: state.fhir_version.clone(),
+            db_pool: state.db_pool.clone(),
+            storage: state.storage.clone(),
+            graphql_enabled: state.config.graphql.is_enabled(),
+            sql_lsp_enabled: cfg!(feature = "lsp") && state.config.db_console.lsp_enabled,
+        }
     }
 }
 
@@ -261,21 +267,6 @@ pub async fn build_unified_payload(state: &RestConsoleState) -> RestConsoleRespo
             },
         },
         AutocompleteSuggestion {
-            id: "api:graphql".to_string(),
-            kind: SuggestionKind::ApiEndpoint,
-            label: "GraphQL".to_string(),
-            path_template: "/api/graphql".to_string(),
-            methods: vec!["POST".to_string()],
-            placeholders: vec![],
-            description: Some("GraphQL endpoint".to_string()),
-            metadata: SuggestionMetadata {
-                resource_type: None,
-                affects_state: false,
-                requires_body: true,
-                category: Some("GraphQL".to_string()),
-            },
-        },
-        AutocompleteSuggestion {
             id: "api:health".to_string(),
             kind: SuggestionKind::ApiEndpoint,
             label: "Health Check".to_string(),
@@ -291,6 +282,24 @@ pub async fn build_unified_payload(state: &RestConsoleState) -> RestConsoleRespo
             },
         },
     ];
+
+    if state.graphql_enabled {
+        suggestions.api_endpoints.push(AutocompleteSuggestion {
+            id: "api:graphql".to_string(),
+            kind: SuggestionKind::ApiEndpoint,
+            label: "GraphQL".to_string(),
+            path_template: "/$graphql".to_string(),
+            methods: vec!["GET".to_string(), "POST".to_string()],
+            placeholders: vec![],
+            description: Some("GraphQL endpoint".to_string()),
+            metadata: SuggestionMetadata {
+                resource_type: None,
+                affects_state: false,
+                requires_body: true,
+                category: Some("GraphQL".to_string()),
+            },
+        });
+    }
 
     // === Build search params by resource (flat map for autocomplete) ===
     let mut search_params: HashMap<String, Vec<SearchParamSuggestion>> = HashMap::new();
@@ -419,6 +428,12 @@ async fn load_all_operations_for_console(state: &RestConsoleState) -> Vec<Operat
     );
 
     for pg_op in postgres_ops {
+        // A shared database may contain operations from a fuller build.
+        if (!state.graphql_enabled && pg_op.id.starts_with("graphql."))
+            || (!state.sql_lsp_enabled && pg_op.id == "ui.lsp.websocket")
+        {
+            continue;
+        }
         let metadata = OperationMetadata::from_core_definition(&pg_op);
         seen_codes.insert(pg_op.id.clone());
         all_operations.push(metadata);
@@ -426,6 +441,9 @@ async fn load_all_operations_for_console(state: &RestConsoleState) -> Vec<Operat
 
     // 2. Include FHIR package operations (OperationDefinition resources from canonical manager)
     for op in state.operation_registry.all() {
+        if !state.graphql_enabled && op.code.trim_start_matches('$') == "graphql" {
+            continue;
+        }
         if !seen_codes.contains(&op.code) {
             all_operations.push(OperationMetadata::from_definition(&op));
             seen_codes.insert(op.code.to_string());

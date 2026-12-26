@@ -4790,6 +4790,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "octofhir-promql"
+version = "0.0.10"
+dependencies = [
+ "promql-parser",
+]
+
+[[package]]
 name = "octofhir-search"
 version = "0.0.10"
 dependencies = [
@@ -4891,8 +4898,10 @@ dependencies = [
  "octofhir-hl7v2",
  "octofhir-notebook",
  "octofhir-notifications",
+ "octofhir-promql",
  "octofhir-search",
  "octofhir-sof",
+ "octofhir-sof-output",
  "octofhir-storage",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4965,6 +4974,17 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "octofhir-sof-output"
+version = "0.0.10"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "octofhir-sof",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -146,6 +146,10 @@ See the [Configuration Reference](/server-rs/configuration/) for all available o
 ## Development Setup
 
 Run `just dev` for the API with hot reload after installing `cargo-watch`.
+The local API omits the embedded console, GraphQL, language servers and Parquet.
+Use `just api_features=mimalloc,graphql,lsp,parquet dev` for all backend features.
+The Docker image includes these features and the console by default.
+
 For frontend work run `just ui-install` once, then `just ui-dev` in a second
 terminal. Open http://localhost:4000/ui/ for the development console. To use
 the prebuilt console on the API port instead, run `just dev-bundled`.

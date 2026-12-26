@@ -66,7 +66,7 @@ ARG BUILD_TIMESTAMP=unknown
 ENV OCTOFHIR_BUILD_GIT_COMMIT=${VCS_REF}
 ENV OCTOFHIR_BUILD_GIT_TIMESTAMP=${BUILD_TIMESTAMP}
 
-# Build release binary with cached cargo registry and target dir.
+# Keep the full server defaults in the image, including UI, GraphQL, LSP and Parquet.
 # `find … -exec touch` refreshes mtimes — BuildKit's deterministic COPY
 # would otherwise leave cargo's incremental cache unable to see source edits.
 # Each platform has its own caches: a multi-platform build runs the platforms at
@@ -78,7 +78,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETPLATFORM},target=/usr/local/car
     && CARGO_PROFILE_RELEASE_LTO=${RELEASE_LTO} \
        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${RELEASE_CODEGEN_UNITS} \
        CARGO_PROFILE_RELEASE_DEBUG=0 \
-       cargo build --release --locked --bin octofhir-server \
+       cargo build --release --locked -p octofhir-server --bin octofhir-server \
     && cp /work/server-rs/target/release/octofhir-server /usr/local/bin/octofhir-server
 
 # -----------------------------------------------------------------------------

@@ -1,0 +1,11 @@
+[package]
+name = "octofhir-promql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PromQL selector scoping and dashboard query expansion"
+publish = false
+
+[dependencies]
+promql-parser = "0.11"

@@ -25,7 +25,12 @@ run:
     cargo run --bin octofhir-server
 
 # Keep the API build, watch, check and test commands on the same Cargo profile.
-api_flags := "--locked --profile dev-fast -p octofhir-server --no-default-features --features mimalloc"
+api_features := "mimalloc"
+api_flags := "--locked --profile dev-fast -p octofhir-server --no-default-features --features " + api_features
+
+# Minimal backend. Example with GraphQL enabled: just api_features=mimalloc,graphql api
+build-api:
+    OCTOFHIR_EMBED_GIT_INFO=0 cargo build {{api_flags}} --bin octofhir-server
 
 # Start the API without a frontend build. Use just ui-dev in a second terminal.
 api:

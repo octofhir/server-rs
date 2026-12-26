@@ -34,6 +34,7 @@ pub mod hooks;
 pub mod json_schema;
 mod lifecycle;
 pub mod log_stream;
+#[cfg(feature = "lsp")]
 pub mod lsp;
 pub mod mapping;
 pub mod mcp;

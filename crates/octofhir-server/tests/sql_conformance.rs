@@ -212,6 +212,13 @@ async fn sql_on_fhir_conformance_details() {
         operation("$sql-export").unwrap()["definition"],
         "http://octofhir.io/OperationDefinition/sql-export"
     );
+    for name in ["$sql-run", "$sql-export"] {
+        let doc = operation(name).unwrap()["documentation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(doc.contains("parquet"), cfg!(feature = "parquet"), "{doc}");
+    }
     assert!(operation("viewdefinition-run").is_none());
     let view_entry = metadata["rest"][0]["resource"]
         .as_array()
@@ -295,9 +302,34 @@ async fn sql_on_fhir_conformance_details() {
         vec![canonical.clone()],
     )
     .await;
-    assert_eq!(parquet.status, StatusCode::OK, "{}", parquet.text());
-    assert_eq!(parquet.content_type, "application/vnd.apache.parquet");
-    assert_eq!(&parquet.bytes[..4], b"PAR1");
+    #[cfg(feature = "parquet")]
+    {
+        assert_eq!(parquet.status, StatusCode::OK, "{}", parquet.text());
+        assert_eq!(parquet.content_type, "application/vnd.apache.parquet");
+        assert_eq!(&parquet.bytes[..4], b"PAR1");
+    }
+    #[cfg(not(feature = "parquet"))]
+    {
+        let explicit = run(
+            &client,
+            &fhir,
+            None,
+            vec![canonical.clone(), format("parquet")],
+        )
+        .await;
+        for rejected in [parquet, explicit] {
+            assert_eq!(
+                rejected.status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                rejected.text()
+            );
+            assert_eq!(
+                rejected.issues()[0],
+                ("not-supported".into(), "_format".into())
+            );
+        }
+    }
 
     // GET, with only primitive parameters.
     let get = answer(
@@ -460,14 +492,19 @@ async fn sql_on_fhir_conformance_details() {
     assert_eq!(births.status, StatusCode::OK, "{}", births.text());
     assert_eq!(births.json()[0], json!({"id": "p1", "birth": "2012"}));
 
-    // $sql-export writes parquet.
+    // Both builds must complete the asynchronous export and serve the result.
+    let (export_format, media_type) = if cfg!(feature = "parquet") {
+        ("parquet", "application/vnd.apache.parquet")
+    } else {
+        ("json", "application/json")
+    };
     let kickoff = client
         .post(format!("{fhir}/$sql-export"))
         .header("Prefer", "respond-async")
         .json(&json!({"resourceType": "Parameters", "parameter": [
             {"name": "subject", "part": [
                 {"name": "subjectCanonical", "valueCanonical": format!("{PATIENTS}|1")}]},
-            format("parquet")
+            format(export_format)
         ]}))
         .send()
         .await
@@ -512,17 +549,24 @@ async fn sql_on_fhir_conformance_details() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(location.ends_with(".parquet"), "{location}");
+    assert!(
+        location.ends_with(&format!(".{export_format}")),
+        "{location}"
+    );
     let file = answer(
         client
             .get(here(&location))
-            .header("Accept", "application/vnd.apache.parquet")
+            .header("Accept", media_type)
             .send()
             .await
             .unwrap(),
     )
     .await;
     assert_eq!(file.status, StatusCode::OK, "{}", file.text());
-    assert_eq!(file.content_type, "application/vnd.apache.parquet");
-    assert_eq!(&file.bytes[..4], b"PAR1");
+    assert_eq!(file.content_type, media_type);
+    if cfg!(feature = "parquet") {
+        assert_eq!(&file.bytes[..4], b"PAR1");
+    } else {
+        assert!(!file.json().as_array().unwrap().is_empty());
+    }
 }

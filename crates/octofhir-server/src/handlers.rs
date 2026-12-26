@@ -684,7 +684,7 @@ fn apply_capability_operations(
             .collect()
     }
     fn install(target: &mut Value, mut operations: Vec<Value>, graphql_enabled: bool) {
-        if graphql_enabled {
+        if cfg!(feature = "graphql") && graphql_enabled {
             operations.push(json!({"name":"graphql","definition":"http://hl7.org/fhir/OperationDefinition/Resource-graphql"}));
         }
         if operations.is_empty() {
@@ -713,16 +713,27 @@ fn apply_capability_operations(
 /// `$` (`$sql-run`, `$sql-export`) and documents what this server's
 /// definitions leave to it.
 fn sql_on_fhir_operation(code: &str, definition: String) -> Value {
+    let (run_formats, export_formats) = if cfg!(feature = "parquet") {
+        (
+            "ndjson (default), json, csv (header), parquet (application/vnd.apache.parquet) and fhir",
+            "ndjson (default), json, csv (header) and parquet",
+        )
+    } else {
+        (
+            "ndjson (default), json, csv (header) and fhir",
+            "ndjson (default), json and csv (header)",
+        )
+    };
     match code {
         "sql-run" => json!({
             "name": "$sql-run",
             "definition": definition,
-            "documentation": "Formats: ndjson (default), json, csv (header), parquet (application/vnd.apache.parquet) and fhir. _format wins over Accept; without _format, Accept selects the format. A FHIR media type in Accept (application/fhir+json) returns any flat format as a Binary resource. _limit is capped at the server's search result limit. patient, group and _since narrow the resources feeding every ViewDefinition (_since by last update, group membership as of the request). source is not supported.",
+            "documentation": format!("Formats: {run_formats}. _format wins over Accept; without _format, Accept selects the format. A FHIR media type in Accept (application/fhir+json) returns any flat format as a Binary resource. _limit is capped at the server's search result limit. patient, group and _since narrow the resources feeding every ViewDefinition (_since by last update, group membership as of the request). source is not supported."),
         }),
         "sql-export" => json!({
             "name": "$sql-export",
             "definition": definition,
-            "documentation": "Formats: ndjson (default), json, csv (header) and parquet; files are split into parts past the configured rows per file. Every subject runs in one snapshot. Status: 202 while running, 303 to the result once finished; DELETE cancels. source is not supported.",
+            "documentation": format!("Formats: {export_formats}; files are split into parts past the configured rows per file. Every subject runs in one snapshot. Status: 202 while running, 303 to the result once finished; DELETE cancels. source is not supported."),
         }),
         "export" => json!({
             "name": "export",
@@ -4352,6 +4363,8 @@ pub struct ServerFeatures {
     pub sql_on_fhir: bool,
     /// GraphQL API
     pub graphql: bool,
+    /// SQL language server for the DB console
+    pub lsp: bool,
     /// Bulk Data Export ($export)
     pub bulk_export: bool,
     /// DB Console (SQL execution)
@@ -4372,9 +4385,10 @@ pub async fn api_settings(State(state): State<crate::server::AppState>) -> impl 
         fhir_version: state.fhir_version.clone(),
         features: ServerFeatures {
             sql_on_fhir: config.sql_on_fhir.enabled,
-            graphql: config.graphql.enabled,
+            graphql: config.graphql.is_enabled(),
             bulk_export: config.bulk_export.enabled,
             db_console: config.db_console.enabled,
+            lsp: cfg!(feature = "lsp") && config.db_console.lsp_enabled,
             auth: true,
             cql: config.cql.enabled,
             metrics: state.prometheus.is_some(),
@@ -10693,6 +10707,20 @@ mod tests {
     }
 
     #[test]
+    fn sql_on_fhir_capabilities_match_build_formats() {
+        for code in ["sql-run", "sql-export"] {
+            let operation = sql_on_fhir_operation(code, format!("http://example.org/{code}"));
+            let docs = operation["documentation"].as_str().unwrap();
+            assert!(docs.contains("ndjson") && docs.contains("csv"));
+            assert_eq!(
+                docs.contains("parquet"),
+                cfg!(feature = "parquet"),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
     fn capability_operations_follow_enabled_handlers_and_invocation_levels() {
         use crate::operations::{OperationDefinition, OperationKind, OperationRegistry};
         let mut registry = OperationRegistry::new();
@@ -10748,6 +10776,9 @@ mod tests {
         );
         assert!(rest["resource"][2].get("operation").is_none());
         apply_capability_operations(&mut metadata, &registry, &handlers, true);
+        #[cfg(not(feature = "graphql"))]
+        assert!(metadata["rest"][0].get("operation").is_none());
+        #[cfg(feature = "graphql")]
         assert_eq!(
             metadata["rest"][0]["operation"],
             json!([{"name":"graphql","definition":"http://hl7.org/fhir/OperationDefinition/Resource-graphql"}])

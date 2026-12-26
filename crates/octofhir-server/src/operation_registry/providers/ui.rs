@@ -7,9 +7,29 @@ use octofhir_core::{OperationDefinition, OperationProvider, categories, modules}
 /// Provider for UI-specific API operations (console, resource list, SQL, etc.)
 pub struct UiOperationProvider;
 
+impl UiOperationProvider {
+    pub(crate) fn configured(sql_lsp: bool) -> impl OperationProvider {
+        ConfiguredUiProvider { sql_lsp }
+    }
+}
+
 impl OperationProvider for UiOperationProvider {
     fn get_operations(&self) -> Vec<OperationDefinition> {
-        vec![
+        Self::configured(true).get_operations()
+    }
+
+    fn module_id(&self) -> &str {
+        modules::SERVER
+    }
+}
+
+struct ConfiguredUiProvider {
+    sql_lsp: bool,
+}
+
+impl OperationProvider for ConfiguredUiProvider {
+    fn get_operations(&self) -> Vec<OperationDefinition> {
+        let mut operations = vec![
             // System info
             OperationDefinition::new(
                 "ui.health",
@@ -49,16 +69,6 @@ impl OperationProvider for UiOperationProvider {
                 modules::SERVER,
             )
             .with_description("Execute SQL query in the DB console"),
-            // PostgreSQL LSP (Language Server Protocol for SQL)
-            OperationDefinition::new(
-                "ui.lsp.websocket",
-                "PostgreSQL LSP",
-                categories::UI,
-                vec!["GET".to_string()],
-                "/api/pg-lsp",
-                modules::SERVER,
-            )
-            .with_description("PostgreSQL Language Server Protocol via WebSocket"),
             // Operations registry API
             OperationDefinition::new(
                 "ui.operations.list",
@@ -200,10 +210,41 @@ impl OperationProvider for UiOperationProvider {
             )
             .with_description("Get audit event analytics and aggregations")
             .with_public(false),
-        ]
+        ];
+        if cfg!(feature = "lsp") && self.sql_lsp {
+            operations.push(
+                OperationDefinition::new(
+                    "ui.lsp.websocket",
+                    "PostgreSQL LSP",
+                    categories::UI,
+                    vec!["GET".to_string()],
+                    "/api/lsp/pg",
+                    modules::SERVER,
+                )
+                .with_description("PostgreSQL Language Server Protocol via WebSocket"),
+            );
+        }
+        operations
     }
 
     fn module_id(&self) -> &str {
         modules::SERVER
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_lsp_needs_both_runtime_and_build_support() {
+        for enabled in [false, true] {
+            let operations = UiOperationProvider::configured(enabled).get_operations();
+            let pg = operations.iter().find(|op| op.id == "ui.lsp.websocket");
+            assert_eq!(pg.is_some(), cfg!(feature = "lsp") && enabled);
+            if let Some(pg) = pg {
+                assert_eq!(pg.path_pattern, "/api/lsp/pg");
+            }
+        }
     }
 }

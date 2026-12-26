@@ -11,7 +11,13 @@ categories.workspace = true
 description = "HTTP server implementation for OctoFHIR"
 
 [features]
-default = ["mimalloc", "embed-ui"]
+default = ["mimalloc", "embed-ui", "graphql", "lsp", "parquet"]
+graphql = ["dep:octofhir-graphql"]
+parquet = ["octofhir-sof/parquet", "octofhir-sof-output/parquet"]
+lsp = [
+    "octofhir-fhirpath/lsp", "dep:async-lsp", "dep:fml-lsp", "dep:text-size",
+    "dep:banshee_syntax", "dep:banshee_hir", "dep:banshee_completion", "dep:banshee_format",
+]
 embed-ui = []
 vendored-openssl = ["reqwest/native-tls-vendored"]
 mimalloc = ["dep:mimalloc"]
@@ -38,9 +44,11 @@ octofhir-notifications = { path = "../octofhir-notifications" }
 octofhir-notebook = { path = "../octofhir-notebook" }
 octofhir-cql-service = { path = "../octofhir-cql-service" }
 octofhir-canonical-core = { workspace = true, features = ["http"] }
-octofhir-graphql = { path = "../octofhir-graphql", features = ["http"] }
+octofhir-graphql = { optional = true, path = "../octofhir-graphql", features = ["http"] }
 # otter-runtime = "0.1"
-octofhir-sof = { workspace = true }
+octofhir-sof = { workspace = true, features = ["guard"] }
+octofhir-sof-output = { path = "../octofhir-sof-output" }
+octofhir-promql = { path = "../octofhir-promql" }
 async-trait = { workspace = true }
 num_cpus = "1.17"
 
@@ -48,15 +56,15 @@ num_cpus = "1.17"
 axum = { workspace = true, features = ["ws", "multipart"] }
 tower = { workspace = true }
 tower-http = { workspace = true }
-async-lsp = { workspace = true }
+async-lsp = { optional = true, workspace = true }
 
 # PostgreSQL Language Server
 banshee_parser = { workspace = true }
-banshee_syntax = { workspace = true }
-banshee_hir = { workspace = true }
-banshee_completion = { workspace = true }
-banshee_format = { workspace = true }
-text-size = { workspace = true }
+banshee_syntax = { optional = true, workspace = true }
+banshee_hir = { optional = true, workspace = true }
+banshee_completion = { optional = true, workspace = true }
+banshee_format = { optional = true, workspace = true }
+text-size = { optional = true, workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = "0.1"
 futures-util = { workspace = true }
@@ -81,7 +89,7 @@ url = { workspace = true }
 ipnetwork = { workspace = true }
 time = { workspace = true }
 json-patch = { workspace = true }
-octofhir-fhirpath = { workspace = true, features = ["lsp", "sql-on-fhir"] }
+octofhir-fhirpath = { workspace = true, features = ["sql-on-fhir"] }
 octofhir-fhir-model = { workspace = true }
 octofhir-hl7v2 = { workspace = true, features = ["transport", "postgres"] }
 octofhir-fhirschema = { workspace = true }
@@ -92,7 +100,7 @@ fml-model = { workspace = true }
 fml-check = { workspace = true }
 ccda-fhir = { workspace = true }
 fml-engine = { workspace = true }
-fml-lsp = { workspace = true }
+fml-lsp = { optional = true, workspace = true }
 
 # UI embedding
 include_dir = "0.7"
@@ -187,3 +195,11 @@ reqwest = { workspace = true }
 filetime = { workspace = true }
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["postgres", "redis"] }
+
+[[test]]
+name = "lsp_completion"
+required-features = ["lsp"]
+
+[[test]]
+name = "fhir_resolver_integration"
+required-features = ["lsp"]

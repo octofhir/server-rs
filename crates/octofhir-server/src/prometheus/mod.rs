@@ -8,7 +8,7 @@ pub mod error;
 pub mod explain;
 pub mod grafana;
 pub mod handlers;
-pub mod promql;
+pub use octofhir_promql as promql;
 
 pub use client::PrometheusClient;
 pub use error::MetricsError;

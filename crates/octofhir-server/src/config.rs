@@ -1016,8 +1016,7 @@ pub struct DbConsoleConfig {
     pub required_role: Option<String>,
 
     /// Enable LSP (Language Server Protocol) features
-    /// Provides autocomplete, hover info, diagnostics for SQL
-    /// Default: true
+    /// Provides autocomplete, hover info, diagnostics for SQL when built with lsp.
     #[serde(default = "default_lsp_enabled")]
     pub lsp_enabled: bool,
 }
@@ -1035,7 +1034,7 @@ fn default_sql_required_role() -> Option<String> {
 }
 
 fn default_lsp_enabled() -> bool {
-    true
+    cfg!(feature = "lsp")
 }
 
 impl Default for DbConsoleConfig {
@@ -1081,8 +1080,7 @@ impl std::fmt::Display for SqlMode {
 /// GraphQL configuration for FHIR GraphQL API
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphQLConfig {
-    /// Enable GraphQL endpoint
-    /// Default: true
+    /// Enable the endpoint when built with graphql (on by default).
     #[serde(default = "default_graphql_enabled")]
     pub enabled: bool,
 
@@ -1115,8 +1113,15 @@ pub struct GraphQLConfig {
     pub resource_types: Vec<String>,
 }
 
+impl GraphQLConfig {
+    /// Explicit configuration cannot enable endpoints absent from the binary.
+    pub(crate) fn is_enabled(&self) -> bool {
+        cfg!(feature = "graphql") && self.enabled
+    }
+}
+
 fn default_graphql_enabled() -> bool {
-    true
+    cfg!(feature = "graphql")
 }
 
 fn default_graphql_introspection() -> bool {

@@ -381,6 +381,7 @@ async fn run_cell(
             let body = json!({ "resourceType": "Parameters", "parameter": parameter });
             post_parse(client, &format!("{base}/fhir/$cql"), &body, parse_cql).await
         }
+        #[cfg(feature = "graphql")]
         "graphql" => {
             let body = json!({ "query": interpolate(&src_str, scope),
                 "variables": deep_interp(&cell.config.get("variables").cloned().unwrap_or_else(|| json!({})), scope) });
@@ -548,7 +549,11 @@ pub async fn notebook_run(
             if matches!(cell.cell_type.as_str(), "pipeline" | "chart" | "input") {
                 continue; // not executed headless
             }
-            run_cell(&client, &base, cell, &scope).await
+            if cell.cell_type == "graphql" && !state.config.graphql.is_enabled() {
+                err_out("GraphQL is disabled on this server")
+            } else {
+                run_cell(&client, &base, cell, &scope).await
+            }
         };
         if let Some(name) = nb.cells[idx].name.clone() {
             scope_insert(&mut scope, &name, &output);

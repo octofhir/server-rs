@@ -8,7 +8,7 @@
 //! - [`IdentityProviderHook`] - Keeps sign-in in step with the IdentityProvider resources
 //! - [`GatewayReloadHook`] - Triggers gateway router reload on App/CustomOperation changes
 //! - [`SearchParamHook`] - Updates search parameter registry on SearchParameter changes
-//! - [`GraphQLSubscriptionHook`] - Forwards events to GraphQL subscription broadcaster
+//! - `GraphQLSubscriptionHook` - Forwards events to GraphQL subscription broadcaster
 //! - [`AsyncAuditHook`] - Logs resource changes asynchronously as FHIR AuditEvents
 //!
 //! # Architecture
@@ -42,6 +42,7 @@
 mod app_subscription;
 mod audit;
 mod gateway;
+#[cfg(feature = "graphql")]
 mod graphql;
 mod identity_provider;
 mod policy;
@@ -50,6 +51,7 @@ mod search;
 pub use app_subscription::AppSubscriptionHook;
 pub use audit::AsyncAuditHook;
 pub use gateway::GatewayReloadHook;
+#[cfg(feature = "graphql")]
 pub use graphql::GraphQLSubscriptionHook;
 pub use identity_provider::IdentityProviderHook;
 pub use policy::PolicyReloadHook;

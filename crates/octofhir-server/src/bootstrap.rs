@@ -913,10 +913,13 @@ pub async fn bootstrap_operations(
         // System operations (always enabled)
         Arc::new(SystemOperationProvider),
         // UI operations (always enabled)
-        Arc::new(UiOperationProvider),
+        Arc::new(UiOperationProvider::configured(
+            config.db_console.lsp_enabled,
+        )),
     ];
 
     // Add GraphQL provider if enabled
+    #[cfg(feature = "graphql")]
     if config.graphql.enabled {
         use octofhir_graphql::GraphQLOperationProvider;
         providers.push(Arc::new(GraphQLOperationProvider));

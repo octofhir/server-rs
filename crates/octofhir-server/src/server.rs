@@ -34,16 +34,19 @@ use octofhir_fhirpath::FhirPathEngine;
 // Note: FhirSchemas are now loaded on-demand from the database
 // The model provider uses an LRU cache to avoid repeated DB queries
 use octofhir_db_postgres::PostgresPackageStore;
+#[cfg(feature = "graphql")]
 use octofhir_graphql::handler::{GraphQLContextTemplate, GraphQLState};
+#[cfg(feature = "graphql")]
 use octofhir_graphql::{FhirSchemaBuilder, InMemoryModelProvider, LazySchema, SchemaBuilderConfig};
 use time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::compression::CompressionLayer;
 
 use crate::events::{RedisEventSyncBuilder, RedisPublishHook};
+#[cfg(feature = "graphql")]
+use crate::hooks::GraphQLSubscriptionHook;
 use crate::hooks::{
-    AsyncAuditHook, GatewayReloadHook, GraphQLSubscriptionHook, HookRegistry, PolicyReloadHook,
-    SearchParamHook,
+    AsyncAuditHook, GatewayReloadHook, HookRegistry, PolicyReloadHook, SearchParamHook,
 };
 use crate::operation_registry::OperationRegistryService;
 use crate::operations::{DynOperationHandler, OperationRegistry, register_core_operations_all};
@@ -146,6 +149,7 @@ pub struct AppStateInner {
     /// Authentication state for token validation
     pub auth_state: AuthState,
     /// GraphQL state for GraphQL handlers
+    #[cfg(feature = "graphql")]
     pub graphql_state: Option<GraphQLState>,
     /// CQL evaluation service (optional, feature-gated)
     pub cql_service: Option<Arc<octofhir_cql_service::CqlService>>,
@@ -250,6 +254,7 @@ impl FromRef<AppState> for AuthorizationState {
     }
 }
 
+#[cfg(feature = "graphql")]
 impl FromRef<AppState> for GraphQLState {
     fn from_ref(state: &AppState) -> Self {
         state
@@ -1009,6 +1014,7 @@ async fn build_app_with_runtime(
 
     // Start GraphQL schema build EARLY in background to improve startup time
     // The schema will be building while other components initialize
+    #[cfg(feature = "graphql")]
     let lazy_schema = if cfg.graphql.enabled {
         let schema_builder_config = SchemaBuilderConfig {
             max_depth: cfg.graphql.max_depth,
@@ -1533,6 +1539,7 @@ async fn build_app_with_runtime(
     tracing::info!("Operations registry bootstrapped with in-memory indexes");
 
     // Create GraphQL state if enabled (schema build was started early)
+    #[cfg(feature = "graphql")]
     let (graphql_state, graphql_subscription_broadcaster) = if let Some(lazy_schema) = lazy_schema {
         // Create PostgresStorage from the pool for GraphQL
         let graphql_storage: octofhir_storage::DynStorage =
@@ -1699,7 +1706,7 @@ async fn build_app_with_runtime(
         &search_config.config().registry,
         &fhir_operations,
         &operation_handlers,
-        graphql_state.is_some(),
+        cfg.graphql.is_enabled(),
         cfg.sql_on_fhir.enabled,
     )
     .await?;
@@ -1761,6 +1768,7 @@ async fn build_app_with_runtime(
     hook_registry.register_resource(Arc::new(search_hook)).await;
 
     // GraphQLSubscriptionHook: forwards events to GraphQL subscription clients
+    #[cfg(feature = "graphql")]
     if let Some(ref graphql_broadcaster) = graphql_subscription_broadcaster {
         let graphql_hook = GraphQLSubscriptionHook::new(graphql_broadcaster.clone());
         hook_registry
@@ -2055,6 +2063,7 @@ async fn build_app_with_runtime(
         policy_cache,
         policy_reload_service,
         auth_state,
+        #[cfg(feature = "graphql")]
         graphql_state,
         cql_service,
         operation_registry,
@@ -2471,13 +2480,6 @@ fn build_router(state: AppState, body_limit: usize, compression: bool) -> Router
             "/api/db-console/maintenance/{schema}/{table}",
             axum::routing::post(crate::operations::db_console_api::run_maintenance),
         )
-        // LSP WebSocket endpoints (authenticated)
-        .route("/api/lsp/pg", get(crate::lsp::pg_lsp_websocket_handler))
-        .route(
-            "/api/lsp/fhirpath",
-            get(crate::lsp::fhirpath_lsp_websocket_handler),
-        )
-        .route("/api/lsp/fml", get(crate::lsp::fml_lsp_websocket_handler))
         // Log stream WebSocket endpoint (authenticated, admin scope required)
         .route(
             "/api/logs/stream",
@@ -2564,7 +2566,21 @@ fn build_router(state: AppState, body_limit: usize, compression: bool) -> Router
         .route("/ui/", get(handlers::ui_index))
         .route("/ui/{*path}", get(handlers::ui_static));
 
-    let mut fhir_router = Router::new()
+    // These sockets share the router's authentication middleware.
+    #[cfg(feature = "lsp")]
+    {
+        router = router
+            .route(
+                "/api/lsp/fhirpath",
+                get(crate::lsp::fhirpath_lsp_websocket_handler),
+            )
+            .route("/api/lsp/fml", get(crate::lsp::fml_lsp_websocket_handler));
+        if state.config.db_console.lsp_enabled {
+            router = router.route("/api/lsp/pg", get(crate::lsp::pg_lsp_websocket_handler));
+        }
+    }
+
+    let fhir_router = Router::new()
         // Async job status endpoints (FHIR asynchronous request pattern)
         .route("/_async-status", get(handlers::async_job_list))
         .route(
@@ -2691,19 +2707,23 @@ fn build_router(state: AppState, body_limit: usize, compression: bool) -> Router
 
     // Add GraphQL route conditionally (before middleware so it goes through auth)
     // GraphQL handlers use State<GraphQLState> which is extracted from AppState via FromRef
-    if state.graphql_state.is_some() {
+    #[cfg(feature = "graphql")]
+    let fhir_router = if state.graphql_state.is_some() {
         router = router.route(
             "/$graphql",
             get(octofhir_graphql::graphql_handler_get).post(octofhir_graphql::graphql_handler),
         );
-        fhir_router = fhir_router.route(
+        let fhir_router = fhir_router.route(
             "/{resource_type}/{id}/$graphql",
             post(octofhir_graphql::instance_graphql_handler),
         );
         tracing::info!(
             "GraphQL endpoints enabled: /$graphql and /fhir/{{resourceType}}/{{id}}/$graphql"
         );
-    }
+        fhir_router
+    } else {
+        fhir_router
+    };
 
     router = router.nest("/fhir", fhir_router);
     router = router.merge(crate::dicom::gateway::routes());

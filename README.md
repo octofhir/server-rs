@@ -111,7 +111,8 @@ key with `OCTOFHIR__SECTION__KEY` environment variables.
 ## Development
 
 ```bash
-just api                       # Start the API without a console build
+just build-api                 # Build the minimal server without starting it
+just api                       # Start the minimal server
 just dev                       # Same API with cargo-watch reloads
 just check-api                 # Check only the server binary and its dependencies
 just check-api --lib           # Check handlers without the binary target
@@ -122,6 +123,21 @@ just test-api                  # Server library tests
 just test-api validation_skip  # Filter library tests by name
 just test-suite json_acceptance # One integration binary (requires Docker)
 just test                      # Full workspace with all features
+```
+
+The local API skips the embedded console, GraphQL, language servers and Parquet.
+FHIR REST, authentication, validation, CQL and the JSON, NDJSON and CSV outputs of
+SQL on FHIR remain available. The Docker image and regular Cargo builds include
+all four optional components. Configuration cannot enable an omitted component.
+
+Select extra features for a particular command or test a library in isolation.
+
+```bash
+just api_features=mimalloc,graphql dev
+just api_features=mimalloc,graphql,lsp,parquet api
+just api_features=mimalloc,parquet test-suite sql_conformance
+just test-crate octofhir-sof-output
+just test-crate octofhir-promql
 ```
 
 The API commands use the incremental `dev-fast` profile, omit debug symbols,

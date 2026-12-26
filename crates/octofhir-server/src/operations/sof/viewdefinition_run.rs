@@ -142,6 +142,7 @@ pub(super) async fn run_view(
         state.config.search.include_limits.max_bytes,
         has_integer64(state),
     )
+    .map_err(Into::into)
 }
 
 #[async_trait]
@@ -311,7 +312,7 @@ pub(super) fn output_format(
     let format = single_text(params, "_format", &["valueCode", "valueString"])
         .map_err(|error| at(error, "_format"))?;
     Negotiated::from_request(format.as_deref(), header(params)?, context.accept())
-        .map_err(|error| at(error, "_format"))
+        .map_err(|error| at(error.into(), "_format"))
 }
 
 #[cfg(test)]

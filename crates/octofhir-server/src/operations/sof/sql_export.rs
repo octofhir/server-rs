@@ -42,7 +42,9 @@ use uuid::Uuid;
 
 use octofhir_sof::ColumnInfo;
 use octofhir_sof::library::SqlLibrary;
-use octofhir_sof::output::{ParquetStreamEncoder, ParquetWriter, RowEncoder, RowFormat};
+#[cfg(feature = "parquet")]
+use octofhir_sof::output::{ParquetStreamEncoder, ParquetWriter};
+use octofhir_sof::output::{RowEncoder, RowFormat};
 use octofhir_sof::plan::{Artifact, ContextArtifacts, Edge, ResolvedJob, Resolver};
 
 use super::output::{OutputColumn, PARQUET_MEDIA_TYPE};
@@ -114,6 +116,7 @@ enum ExportFormat {
     Ndjson,
     Csv,
     Json,
+    #[cfg(feature = "parquet")]
     Parquet,
 }
 
@@ -141,10 +144,20 @@ impl ExportFormat {
             "ndjson" | "application/x-ndjson" | "application/ndjson" => Ok(Self::Ndjson),
             "csv" | "text/csv" => Ok(Self::Csv),
             "json" | "application/json" => Ok(Self::Json),
+            #[cfg(feature = "parquet")]
             "parquet" | PARQUET_MEDIA_TYPE | "application/parquet" => Ok(Self::Parquet),
+            #[cfg(not(feature = "parquet"))]
+            "parquet" | PARQUET_MEDIA_TYPE | "application/parquet" => Err(
+                OperationError::NotSupported("Parquet output is disabled in this build".into()),
+            ),
             "fhir" => Err(OperationError::InvalidParameters(
                 "_format: fhir is offered by $sql-run only; an export produces flat files".into(),
             )),
+            #[cfg(not(feature = "parquet"))]
+            other => Err(OperationError::NotSupported(format!(
+                "_format {other} is not supported; use ndjson, csv or json"
+            ))),
+            #[cfg(feature = "parquet")]
             other => Err(OperationError::NotSupported(format!(
                 "_format {other} is not supported; use ndjson, csv, json or parquet"
             ))),
@@ -156,6 +169,7 @@ impl ExportFormat {
             Self::Ndjson => "ndjson",
             Self::Csv => "csv",
             Self::Json => "json",
+            #[cfg(feature = "parquet")]
             Self::Parquet => "parquet",
         }
     }
@@ -166,16 +180,20 @@ impl ExportFormat {
             Self::Ndjson => FileFormat::Rows(RowFormat::Ndjson),
             Self::Csv => FileFormat::Rows(RowFormat::Csv { header }),
             Self::Json => FileFormat::Rows(RowFormat::Json),
+            #[cfg(feature = "parquet")]
             Self::Parquet => FileFormat::Parquet,
         }
     }
 
-    fn from_code(code: &str) -> Self {
+    // A queued job may have been scheduled by a build with other formats enabled.
+    fn from_code(code: &str) -> Result<Self, String> {
         match code {
-            "csv" => Self::Csv,
-            "json" => Self::Json,
-            "parquet" => Self::Parquet,
-            _ => Self::Ndjson,
+            "ndjson" => Ok(Self::Ndjson),
+            "csv" => Ok(Self::Csv),
+            "json" => Ok(Self::Json),
+            #[cfg(feature = "parquet")]
+            "parquet" => Ok(Self::Parquet),
+            _ => Err(format!("Unsupported export format: {code}")),
         }
     }
 }
@@ -716,7 +734,7 @@ pub async fn execute_sql_export(
     let job: ResolvedJob =
         serde_json::from_value(body["resolved"].clone()).map_err(|error| error.to_string())?;
     let scope = ViewScope::from_parameters(&body["scope"]).map_err(|error| error.to_string())?;
-    let format = ExportFormat::from_code(body["format"].as_str().unwrap_or("ndjson"));
+    let format = ExportFormat::from_code(body["format"].as_str().unwrap_or("ndjson"))?;
     let header = body["header"].as_bool().unwrap_or(true);
     let export_path = body["config"]["export_path"]
         .as_str()
@@ -823,6 +841,7 @@ struct OpenFile {
 #[derive(Clone, Copy, Debug)]
 enum FileFormat {
     Rows(RowFormat),
+    #[cfg(feature = "parquet")]
     Parquet,
 }
 
@@ -830,6 +849,7 @@ impl FileFormat {
     fn extension(self) -> &'static str {
         match self {
             Self::Rows(format) => format.extension(),
+            #[cfg(feature = "parquet")]
             Self::Parquet => "parquet",
         }
     }
@@ -838,6 +858,7 @@ impl FileFormat {
 /// The encoder of one export file.
 enum Encoder {
     Rows(RowEncoder),
+    #[cfg(feature = "parquet")]
     Parquet(Box<ParquetStreamEncoder>),
 }
 
@@ -851,6 +872,7 @@ impl Encoder {
                 let start = encoder.start().into_bytes();
                 (Self::Rows(encoder), start)
             }
+            #[cfg(feature = "parquet")]
             FileFormat::Parquet => {
                 let encoder = ParquetStreamEncoder::new(columns.to_vec(), &ParquetWriter::new())
                     .map_err(|error| error.to_string())?;
@@ -862,6 +884,7 @@ impl Encoder {
     fn rows(&self) -> usize {
         match self {
             Self::Rows(encoder) => encoder.rows(),
+            #[cfg(feature = "parquet")]
             Self::Parquet(encoder) => encoder.rows(),
         }
     }
@@ -869,6 +892,7 @@ impl Encoder {
     fn row(&mut self, row: &str) -> Result<Vec<u8>, String> {
         match self {
             Self::Rows(encoder) => encoder.row_json(row).map(String::into_bytes),
+            #[cfg(feature = "parquet")]
             Self::Parquet(encoder) => encoder.row_json(row),
         }
         .map_err(|error| error.to_string())
@@ -877,6 +901,7 @@ impl Encoder {
     fn finish(self) -> Result<Vec<u8>, String> {
         match self {
             Self::Rows(encoder) => Ok(encoder.finish().into_bytes()),
+            #[cfg(feature = "parquet")]
             Self::Parquet(encoder) => encoder.finish().map_err(|error| error.to_string()),
         }
     }
@@ -1042,6 +1067,15 @@ mod tests {
             ExportFormat::parse(&with("fhir")),
             Err(OperationError::InvalidParameters(_))
         ));
+        #[cfg(not(feature = "parquet"))]
+        for format in ["parquet", PARQUET_MEDIA_TYPE, "application/parquet"] {
+            assert!(matches!(
+                ExportFormat::parse(&with(format)),
+                Err(OperationError::NotSupported(_))
+            ));
+            assert!(ExportFormat::from_code(format).is_err());
+        }
+        #[cfg(feature = "parquet")]
         assert_eq!(
             ExportFormat::parse(&with("parquet")).unwrap(),
             ExportFormat::Parquet
