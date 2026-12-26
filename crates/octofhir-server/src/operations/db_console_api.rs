@@ -957,40 +957,6 @@ pub async fn analyze_index_advisor(
         .into_response())
 }
 
-#[cfg(test)]
-mod index_advisor_tests {
-    use super::{base_param_name, extract_fhir_query_parts, priority_rank};
-
-    #[test]
-    fn extracts_resource_type_and_query_from_fhir_url() {
-        let (resource_type, query) =
-            extract_fhir_query_parts("GET /fhir/Observation?subject=Patient/123&code=x");
-
-        assert_eq!(resource_type.as_deref(), Some("Observation"));
-        assert_eq!(query.as_deref(), Some("subject=Patient/123&code=x"));
-    }
-
-    #[test]
-    fn extracts_resource_type_without_fhir_prefix() {
-        let (resource_type, query) = extract_fhir_query_parts("Patient?name=smith");
-
-        assert_eq!(resource_type.as_deref(), Some("Patient"));
-        assert_eq!(query.as_deref(), Some("name=smith"));
-    }
-
-    #[test]
-    fn reduces_modifier_and_chain_to_base_param() {
-        assert_eq!(base_param_name("name:contains"), "name");
-        assert_eq!(base_param_name("subject.name"), "subject");
-    }
-
-    #[test]
-    fn priority_rank_orders_high_first() {
-        assert!(priority_rank("high") < priority_rank("medium"));
-        assert!(priority_rank("medium") < priority_rank("low"));
-    }
-}
-
 // ============================================================================
 // Active Queries
 // ============================================================================
@@ -1253,4 +1219,38 @@ pub async fn run_maintenance(
         })),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod index_advisor_tests {
+    use super::{base_param_name, extract_fhir_query_parts, priority_rank};
+
+    #[test]
+    fn extracts_resource_type_and_query_from_fhir_url() {
+        let (resource_type, query) =
+            extract_fhir_query_parts("GET /fhir/Observation?subject=Patient/123&code=x");
+
+        assert_eq!(resource_type.as_deref(), Some("Observation"));
+        assert_eq!(query.as_deref(), Some("subject=Patient/123&code=x"));
+    }
+
+    #[test]
+    fn extracts_resource_type_without_fhir_prefix() {
+        let (resource_type, query) = extract_fhir_query_parts("Patient?name=smith");
+
+        assert_eq!(resource_type.as_deref(), Some("Patient"));
+        assert_eq!(query.as_deref(), Some("name=smith"));
+    }
+
+    #[test]
+    fn reduces_modifier_and_chain_to_base_param() {
+        assert_eq!(base_param_name("name:contains"), "name");
+        assert_eq!(base_param_name("subject.name"), "subject");
+    }
+
+    #[test]
+    fn priority_rank_orders_high_first() {
+        assert!(priority_rank("high") < priority_rank("medium"));
+        assert!(priority_rank("medium") < priority_rank("low"));
+    }
 }

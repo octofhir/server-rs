@@ -283,7 +283,11 @@ fn weighted(components: &[Component]) -> Outcome {
         tally: Tally::default(),
         used: &[],
         observations: 0,
-        score: (weights > 0.0).then(|| sum / weights),
+        score: if weights > 0.0 {
+            Some(sum / weights)
+        } else {
+            None
+        },
     }
 }
 

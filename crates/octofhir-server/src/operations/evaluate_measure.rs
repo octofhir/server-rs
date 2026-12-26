@@ -318,7 +318,11 @@ impl Tally {
             Scoring::Proportion => denominator.checked_sub(exclusion + exception)?,
             Scoring::Ratio => denominator.checked_sub(exclusion)?,
         };
-        (bottom > 0).then(|| top as f64 / bottom as f64)
+        if bottom > 0 {
+            Some(top as f64 / bottom as f64)
+        } else {
+            None
+        }
     }
 
     /// The populations of a report; each observation of a group is a population of its own.
@@ -601,7 +605,11 @@ impl<'m> Group<'m> {
             Scoring::Ratio if !self.observations.is_empty() => {
                 let numerator = aggregate(ObservationTarget::Numerator)?;
                 let denominator = aggregate(ObservationTarget::Denominator)?;
-                (denominator != 0.0).then(|| numerator / denominator)
+                if denominator != 0.0 {
+                    Some(numerator / denominator)
+                } else {
+                    None
+                }
             }
             _ => tally.score(scoring),
         }
