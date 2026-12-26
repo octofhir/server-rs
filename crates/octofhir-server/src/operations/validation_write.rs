@@ -38,7 +38,7 @@ pub(super) async fn check_write(
     mode: WriteMode,
     resource_type: &str,
     id: Option<&str>,
-    candidate: Option<&Value>,
+    candidate: Option<std::borrow::Cow<'_, Value>>,
     references: &crate::handlers::LocalReferenceSet,
 ) -> Result<Option<Issue>, OperationError> {
     let id = if mode == WriteMode::Create { None } else { id };
@@ -49,7 +49,7 @@ pub(super) async fn check_write(
     } else {
         None
     };
-    let mut prepared = candidate.cloned();
+    let mut prepared = candidate.map(std::borrow::Cow::into_owned);
     if let Some(resource) = &mut prepared {
         let identity = if mode == WriteMode::Update {
             IdPolicy::Update {

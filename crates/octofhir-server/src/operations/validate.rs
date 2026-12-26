@@ -8,6 +8,7 @@ use crate::operations::handler::OperationLevel;
 use async_trait::async_trait;
 use octofhir_core::ResourceType;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -108,20 +109,27 @@ impl ValidateOperation {
         }
     }
 
-    fn requested_profile(params: &Value) -> Result<Option<&str>, OperationError> {
-        let profiles: Vec<_> = params["parameter"]
+    /// Check cardinality without allocating a list of every matching parameter.
+    fn single_parameter<'a>(
+        params: &'a Value,
+        name: &str,
+    ) -> Result<Option<&'a Value>, OperationError> {
+        let mut matches = params["parameter"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|parameter| parameter["name"].as_str() == Some("profile"))
-            .collect();
-        if profiles.len() > 1 {
-            return Err(OperationError::InvalidParameters(
-                "profile permits only one value".into(),
-            ));
+            .filter(|parameter| parameter["name"].as_str() == Some(name));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(OperationError::InvalidParameters(format!(
+                "{name} permits only one value"
+            )));
         }
-        profiles
-            .first()
+        Ok(first)
+    }
+
+    fn requested_profile(params: &Value) -> Result<Option<&str>, OperationError> {
+        Self::single_parameter(params, "profile")?
             .map(|parameter| {
                 if parameter.as_object().is_some_and(|object| {
                     object
@@ -149,37 +157,13 @@ impl ValidateOperation {
             .transpose()
     }
 
-    /// An explicitly requested profile must be resolvable; it is not an
-    /// optional declaration that may be ignored with a warning.
     async fn validate_requested_profile(
         &self,
         state: &AppState,
         context: &crate::operations::OperationContext,
-        params: &Value,
+        schemas: &[String],
         resource: &Value,
     ) -> Result<crate::validation::ValidationOutcome, OperationError> {
-        let profile = Self::requested_profile(params)?;
-        if let Some(profile) = profile
-            && state
-                .model_provider
-                .get_schema_by_url(profile)
-                .await
-                .is_none()
-        {
-            return Err(OperationError::InvalidParameters(format!(
-                "Cannot validate against unavailable profile: {profile}"
-            )));
-        }
-        let resource_type = resource["resourceType"].as_str().ok_or_else(|| {
-            OperationError::InvalidParameters("Resource must have a resourceType".into())
-        })?;
-        let mut schemas =
-            crate::validation::ValidationService::schemas_for(resource, resource_type);
-        if let Some(profile) = profile
-            && !schemas.iter().any(|schema| schema == profile)
-        {
-            schemas.push(profile.to_owned());
-        }
         let resolver = (!state.config.validation.skip_reference_validation).then(|| {
             Arc::new(super::validation_reference::ValidationReferenceResolver::new(state, context))
         });
@@ -187,13 +171,13 @@ impl ValidateOperation {
             Some(resolver) => {
                 state
                     .validation_service
-                    .validate_profiles_with_resolver(resource, &schemas, None, resolver.clone())
+                    .validate_profiles_with_resolver(resource, schemas, None, resolver.clone())
                     .await
             }
             None => {
                 state
                     .validation_service
-                    .validate_against_profiles(resource, &schemas)
+                    .validate_against_profiles(resource, schemas)
                     .await
             }
         };
@@ -205,26 +189,17 @@ impl ValidateOperation {
         Ok(outcome)
     }
 
-    /// Extracts the resource from the Parameters input.
-    fn extract_resource(&self, params: &Value) -> Option<Value> {
-        params["parameter"]
-            .as_array()
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|p| p["name"].as_str() == Some("resource"))
-                    .and_then(|p| p["resource"].as_object())
-                    .map(|o| Value::Object(o.clone()))
-            })
-            .or_else(|| {
-                // If params is directly a resource (not Parameters), return it
-                if params.get("resourceType").is_some()
-                    && params["resourceType"].as_str() != Some("Parameters")
-                {
-                    Some(params.clone())
-                } else {
-                    None
-                }
-            })
+    /// Only create needs a different validation body, and only when the caller
+    /// supplied an id. Keep the original JSON intact for the rest of the request.
+    fn validation_body(resource: &Value, mode: Option<WriteMode>) -> Cow<'_, Value> {
+        let mut body = Cow::Borrowed(resource);
+        if mode == Some(WriteMode::Create)
+            && resource.get("id").is_some()
+            && let Some(object) = body.to_mut().as_object_mut()
+        {
+            object.remove("id");
+        }
+        body
     }
 
     /// Extracts the profile URL from the resource's meta.profile.
@@ -238,18 +213,7 @@ impl ValidateOperation {
 
     /// Parse the requested action; its write checks run after content validation.
     fn check_mode(params: &Value, instance: bool) -> Result<Option<WriteMode>, OperationError> {
-        let modes: Vec<_> = params["parameter"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|parameter| parameter["name"].as_str() == Some("mode"))
-            .collect();
-        if modes.len() > 1 {
-            return Err(OperationError::InvalidParameters(
-                "mode permits only one value".into(),
-            ));
-        }
-        let Some(parameter) = modes.first() else {
+        let Some(parameter) = Self::single_parameter(params, "mode")? else {
             return Ok(None);
         };
         if parameter.as_object().is_some_and(|object| {
@@ -287,23 +251,13 @@ impl ValidateOperation {
         }))
     }
 
-    fn checked_resource(
+    fn checked_resource<'a>(
         &self,
-        params: &Value,
+        params: &'a Value,
         ignore_content: bool,
-    ) -> Result<Option<Value>, OperationError> {
-        let resources: Vec<_> = params["parameter"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|parameter| parameter["name"] == "resource")
-            .collect();
-        if resources.len() > 1 {
-            return Err(OperationError::InvalidParameters(
-                "resource permits only one value".into(),
-            ));
-        }
-        if let Some(parameter) = resources.first()
+    ) -> Result<Option<&'a Value>, OperationError> {
+        let supplied = Self::single_parameter(params, "resource")?;
+        if let Some(parameter) = supplied
             && (!parameter["resource"].is_object()
                 || parameter.as_object().is_some_and(|object| {
                     object
@@ -318,7 +272,12 @@ impl ValidateOperation {
         if ignore_content {
             return Ok(None);
         }
-        Ok(self.extract_resource(params))
+        if let Some(parameter) = supplied {
+            return Ok(Some(&parameter["resource"]));
+        }
+        Ok((params.get("resourceType").is_some()
+            && params["resourceType"].as_str() != Some("Parameters"))
+        .then_some(params))
     }
 
     async fn handle_invocation(
@@ -366,14 +325,9 @@ impl ValidateOperation {
                 Issue::information("informational", "Delete validation completed successfully")
             })]));
         }
-        let mut resource = supplied.ok_or_else(|| {
+        let resource = supplied.ok_or_else(|| {
             OperationError::InvalidParameters("resource parameter required".into())
         })?;
-        if mode == Some(WriteMode::Create)
-            && let Some(object) = resource.as_object_mut()
-        {
-            object.remove("id");
-        }
         let Some(resource_type) = resource["resourceType"].as_str() else {
             return Ok(self.build_outcome(vec![Issue::error(
                 "required",
@@ -402,25 +356,28 @@ impl ValidateOperation {
                 &octofhir_storage::SearchParams::new(),
             )?;
         }
+        // An explicitly requested profile must resolve, even if meta.profile
+        // would otherwise only generate a warning. Check it after write policy.
+        if let Some(profile) = profile
+            && state
+                .model_provider
+                .get_schema_by_url(profile)
+                .await
+                .is_none()
+        {
+            return Err(OperationError::InvalidParameters(format!(
+                "Cannot validate against unavailable profile: {profile}"
+            )));
+        }
+        let resource = Self::validation_body(resource, mode);
+        let mut schemas =
+            crate::validation::ValidationService::schemas_for(&resource, resource_type);
+        if let Some(profile) = profile
+            && !schemas.iter().any(|schema| schema == profile)
+        {
+            schemas.push(profile.to_owned());
+        }
         let (mut outcome, references) = if mode.is_some() {
-            if let Some(profile) = profile
-                && state
-                    .model_provider
-                    .get_schema_by_url(profile)
-                    .await
-                    .is_none()
-            {
-                return Err(OperationError::InvalidParameters(format!(
-                    "Cannot validate against unavailable profile: {profile}"
-                )));
-            }
-            let mut schemas =
-                crate::validation::ValidationService::schemas_for(&resource, resource_type);
-            if let Some(profile) = profile
-                && !schemas.iter().any(|schema| schema == profile)
-            {
-                schemas.push(profile.to_owned());
-            }
             match crate::handlers::validate_write_content(&resource, state, &schemas).await {
                 Ok(validated) => validated,
                 Err(octofhir_api::ApiError::UnprocessableEntity {
@@ -435,7 +392,7 @@ impl ValidateOperation {
             }
         } else {
             (
-                self.validate_requested_profile(state, context, params, &resource)
+                self.validate_requested_profile(state, context, &schemas, &resource)
                     .await?,
                 Default::default(),
             )
@@ -448,7 +405,7 @@ impl ValidateOperation {
                 mode,
                 resource_type,
                 id,
-                Some(&resource),
+                Some(resource),
                 &references,
             )
             .await?
@@ -588,11 +545,11 @@ impl ValidateOperation {
         params: &Value,
         expected_type: Option<&str>,
     ) -> Result<Value, OperationError> {
-        let resource = self.extract_resource(params).ok_or_else(|| {
+        let resource = self.checked_resource(params, false)?.ok_or_else(|| {
             OperationError::InvalidParameters("resource parameter required".into())
         })?;
 
-        self.validate_resource_value(&resource, expected_type).await
+        self.validate_resource_value(resource, expected_type).await
     }
 }
 
@@ -813,9 +770,10 @@ mod tests {
             }]
         });
 
-        let resource = op.extract_resource(&params);
+        let resource = op.checked_resource(&params, false).unwrap();
         assert!(resource.is_some());
         let res = resource.unwrap();
+        assert!(std::ptr::eq(res, &params["parameter"][0]["resource"]));
         assert_eq!(res["resourceType"], "Patient");
         assert_eq!(res["id"], "123");
     }
@@ -830,9 +788,30 @@ mod tests {
             "id": "456"
         });
 
-        let resource = op.extract_resource(&direct);
+        let resource = op.checked_resource(&direct, false).unwrap();
         assert!(resource.is_some());
+        assert!(std::ptr::eq(resource.unwrap(), &direct));
         assert_eq!(resource.unwrap()["id"], "456");
+    }
+
+    #[test]
+    fn only_create_with_a_supplied_id_needs_a_private_body() {
+        let resource =
+            json!({"resourceType":"Binary", "data":"A".repeat(64 * 1024), "id":"original"});
+        for mode in [None, Some(WriteMode::Update)] {
+            let body = ValidateOperation::validation_body(&resource, mode);
+            assert!(std::ptr::eq(body.as_ref(), &resource));
+        }
+        let created = ValidateOperation::validation_body(&resource, Some(WriteMode::Create));
+        assert_eq!(resource["id"], "original");
+        assert!(created.get("id").is_none());
+        assert_eq!(created["data"], resource["data"]);
+        // The rollback write consumes this copy without cloning the content again.
+        let data = created["data"].as_str().unwrap().as_ptr();
+        let prepared = created.into_owned();
+        assert_eq!(prepared["data"].as_str().unwrap().as_ptr(), data);
+        let without_id = ValidateOperation::validation_body(&prepared, Some(WriteMode::Create));
+        assert!(std::ptr::eq(without_id.as_ref(), &prepared));
     }
 
     #[test]

@@ -318,16 +318,19 @@ impl ValidationService {
     /// base type. FHIR leaves verification of these claims to the server;
     /// unavailable profiles produce warnings and do not fail the resource.
     pub(crate) fn schemas_for(resource: &JsonValue, resource_type: &str) -> Vec<String> {
-        let mut schemas = vec![resource_type.to_string()];
-
-        if let Some(profiles) = resource
+        let profiles = resource
             .get("meta")
             .and_then(|m| m.get("profile"))
-            .and_then(|p| p.as_array())
-        {
-            schemas.extend(profiles.iter().filter_map(|p| p.as_str()).map(String::from));
-        }
-
+            .and_then(JsonValue::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let mut schemas = Vec::with_capacity(1 + profiles.len());
+        schemas.push(resource_type.to_owned());
+        schemas.extend(
+            profiles
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(String::from),
+        );
         schemas
     }
 
@@ -376,28 +379,31 @@ impl ValidationService {
         .await
     }
 
-    async fn run_validation(
+    /// Compact available profiles in the input buffer. Move only into slots
+    /// already visited, preserving the order and multiplicity of both streams.
+    async fn resolve_schemas(
         &self,
-        resource: &JsonValue,
-        shared_resource: Option<&Arc<JsonValue>>,
-        schemas: Vec<String>,
-        known_refs: Option<&std::collections::HashSet<String>>,
-    ) -> ValidationOutcome {
-        let base = resource.get("resourceType").and_then(JsonValue::as_str);
-        let mut available = Vec::new();
+        base: Option<&str>,
+        mut schemas: Vec<String>,
+    ) -> (Vec<String>, Vec<ValidationIssue>) {
+        let mut kept = 0;
         let mut unavailable = Vec::new();
-        for schema in schemas {
+        for index in 0..schemas.len() {
+            let schema = &schemas[index];
             // Preserve hard errors for an unavailable base resource schema.
             // Declared profiles are canonicals, including URNs and relative
             // URIs; `contains("://")` cannot identify their role reliably.
             if Some(schema.as_str()) == base
                 || self
                     .schema_provider
-                    .get_schema_by_url(&schema)
+                    .get_schema_by_url(schema)
                     .await
                     .is_some()
             {
-                available.push(schema);
+                if kept != index {
+                    schemas.swap(kept, index);
+                }
+                kept += 1;
             } else {
                 unavailable.push(ValidationIssue {
                     severity: IssueSeverity::Warning,
@@ -407,6 +413,19 @@ impl ValidationService {
                 });
             }
         }
+        schemas.truncate(kept);
+        (schemas, unavailable)
+    }
+
+    async fn run_validation(
+        &self,
+        resource: &JsonValue,
+        shared_resource: Option<&Arc<JsonValue>>,
+        schemas: Vec<String>,
+        known_refs: Option<&std::collections::HashSet<String>>,
+    ) -> ValidationOutcome {
+        let base = resource.get("resourceType").and_then(JsonValue::as_str);
+        let (available, unavailable) = self.resolve_schemas(base, schemas).await;
         let result = match shared_resource {
             Some(resource) => {
                 self.validator
@@ -823,6 +842,33 @@ mod outcome_tests {
                 ),
             ),
         };
+        let names = [
+            "Patient",
+            "urn:a",
+            "Observation",
+            "urn:b",
+            "urn:a",
+            "Patient",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let allocation = names.as_ptr() as usize;
+        let (available, warnings) = service.resolve_schemas(Some("Patient"), names).await;
+        assert_eq!(available.as_ptr() as usize, allocation);
+        assert_eq!(available, ["Patient", "Observation", "Patient"]);
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|issue| issue.diagnostics.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Could not resolve declared profile: urn:a",
+                "Could not resolve declared profile: urn:b",
+                "Could not resolve declared profile: urn:a",
+            ]
+        );
+
         let outcome = service.validate(&serde_json::json!({"resourceType":"Patient", "meta":{"profile":["urn:test:unavailable-profile", "https://example.test/unavailable-profile"]}})).await;
         assert!(outcome.valid);
         assert_eq!(
