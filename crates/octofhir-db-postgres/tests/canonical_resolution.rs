@@ -390,3 +390,70 @@ async fn measure_default_manager_reads() {
     );
     store.pool().close().await;
 }
+
+#[tokio::test]
+async fn required_binding_respects_fhir_release_and_explicit_code_system_version() {
+    use octofhir_fhir_model::terminology::TerminologyProvider;
+    use octofhir_search::{HybridTerminologyProvider, TerminologyConfig};
+    let (_container, store, manager) = fixture().await;
+    let manager = Arc::new(manager);
+    let vs = "http://hl7.org/fhir/ValueSet/encounter-status";
+    let cs = "http://hl7.org/fhir/encounter-status";
+    let releases = [
+        ("4.0.1", "finished", "completed"),
+        ("5.0.0", "completed", "finished"),
+    ];
+    for (version, code, _) in releases {
+        let docs = vec![
+            json!({
+                "resourceType": "ValueSet", "id": "encounter-status", "url": vs,
+                "version": version, "compose": {"include": [{"system": cs}]}
+            }),
+            json!({
+                "resourceType": "CodeSystem", "id": "encounter-status", "url": cs,
+                "version": version, "content": "complete", "concept": [{"code": code}]
+            }),
+        ];
+        install(&store, "example.core", version, version, docs).await;
+    }
+
+    // Business versions of an included system are independent of the FHIR release.
+    let pinned = "https://example.org/ValueSet/pinned";
+    let system = "https://example.org/CodeSystem/status";
+    for (version, code) in [("1.0.0", "old"), ("2.0.0", "new")] {
+        let docs = vec![
+            json!({
+                "resourceType": "ValueSet", "id": "pinned", "url": pinned,
+                "version": version, "compose": {"include": [{"system": system, "version": "1.0.0"}]}
+            }),
+            json!({
+                "resourceType": "CodeSystem", "id": "status", "url": system,
+                "version": version, "content": "complete", "concept": [{"code": code}]
+            }),
+        ];
+        install(&store, "example.status", version, "4.0.1", docs).await;
+    }
+    let config = TerminologyConfig {
+        server_url: "http://127.0.0.1:1".into(),
+        ..Default::default()
+    };
+    for (release, valid, invalid) in releases {
+        let provider =
+            HybridTerminologyProvider::for_release(manager.clone(), &config, release).unwrap();
+        for url in [format!("{vs}|{release}"), vs.to_owned()] {
+            for (code, expected) in [(valid, true), (invalid, false), (valid, true)] {
+                let result = provider
+                    .validate_code_vs(&url, None, code, None)
+                    .await
+                    .unwrap();
+                assert!(result.message.is_none(), "{:?}", result.message);
+                assert_eq!(result.result, expected, "{release} {url} {code}");
+            }
+        }
+    }
+    let provider = HybridTerminologyProvider::for_release(manager, &config, "4.0.1").unwrap();
+    let expansion = provider.expand_valueset(pinned, None).await.unwrap();
+    assert_eq!(expansion.contains.len(), 1);
+    assert_eq!(expansion.contains[0].code, "old");
+    assert_eq!(expansion.contains[0].system.as_deref(), Some(system));
+}

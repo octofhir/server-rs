@@ -91,6 +91,8 @@ pub enum TerminologyError {
 /// from the shared `octofhir-fhir-model` crate, which uses moka for TTL-based caching.
 #[derive(Debug)]
 pub struct HybridTerminologyProvider {
+    // Fixed at construction so cached expansions cannot cross release boundaries.
+    fhir_version: Option<&'static str>,
     /// Reference to the canonical manager for local package lookups
     canonical_manager: Arc<CanonicalManager>,
 
@@ -166,6 +168,7 @@ impl HybridTerminologyProvider {
 
         Ok(Self {
             canonical_manager,
+            fhir_version: None,
             remote,
             vs_validation_cache: moka::sync::Cache::builder()
                 .max_capacity(VS_VALIDATION_CACHE_CAPACITY)
@@ -180,13 +183,33 @@ impl HybridTerminologyProvider {
         })
     }
 
+    /// Scope core terminology to the running server's FHIR release. A pinned
+    /// ValueSet often includes an unversioned CodeSystem shared by R4, R5 and R6.
+    pub fn for_release(
+        manager: Arc<CanonicalManager>,
+        config: &TerminologyConfig,
+        release: &'static str,
+    ) -> Result<Self, TerminologyError> {
+        let mut provider = Self::new(manager, config)?;
+        provider.fhir_version = Some(release);
+        Ok(provider)
+    }
+
     /// Resolve a canonical URL (ValueSet/CodeSystem) with process-level caching.
     /// Returns `None` if the canonical cannot be resolved locally.
     async fn resolve_cached(&self, url: &str) -> Option<Arc<CachedCanonical>> {
         if let Some(hit) = self.canonical_cache.get(url) {
             return hit;
         }
-        let value = self.canonical_manager.resolve(url).await.ok().map(|r| {
+        let resolved = match self.fhir_version {
+            Some(version) if url.starts_with("http://hl7.org/fhir/") => {
+                self.canonical_manager
+                    .resolve_with_fhir_version(url, version)
+                    .await
+            }
+            _ => self.canonical_manager.resolve(url).await,
+        };
+        let value = resolved.ok().map(|r| {
             Arc::new(CachedCanonical {
                 resource_type: r.resource.resource_type,
                 content: r.resource.content,
@@ -352,7 +375,15 @@ impl HybridTerminologyProvider {
                 complete = false;
             } else if let Some(ref sys) = system {
                 // No explicit concept list - load all codes from the CodeSystem.
-                if let Some(cs_concepts) = self.load_codesystem_concepts(sys).await {
+                let canonical = include
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!("{sys}|{v}"));
+                if let Some(cs_concepts) = self
+                    .load_codesystem_concepts(canonical.as_deref().unwrap_or(sys))
+                    .await
+                {
                     for concept in cs_concepts {
                         concepts.push(ValueSetConcept {
                             code: concept.code,

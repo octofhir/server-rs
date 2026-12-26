@@ -803,7 +803,11 @@ async fn build_app_with_runtime(
 
     let terminology_provider: Option<Arc<HybridTerminologyProvider>> =
         match crate::canonical::get_manager() {
-            Some(manager) => match HybridTerminologyProvider::new(manager, &cfg.terminology) {
+            Some(manager) => match HybridTerminologyProvider::for_release(
+                manager,
+                &cfg.terminology,
+                release.version(),
+            ) {
                 Ok(provider) => {
                     tracing::info!(
                         server_url = %cfg.terminology.server_url,
