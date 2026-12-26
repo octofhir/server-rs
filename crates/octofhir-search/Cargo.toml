@@ -31,7 +31,7 @@ octofhir-fhir-model = { workspace = true }
 octofhir-fhirpath = { workspace = true }
 
 # UCUM canonical units for unit-aware quantity search
-octofhir-ucum = { version = "0.9.3", default-features = false, features = ["platform-math"] }
+octofhir-ucum = { version = "0.9.4", default-features = false, features = ["platform-math"] }
 
 # Workspace dependencies
 dashmap = { workspace = true }

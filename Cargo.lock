@@ -2422,9 +2422,9 @@ dependencies = [
 
 [[package]]
 name = "fhir-diff"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b45e0e3214a56edc8aa6b6b103a6c6ab89c71fc84d0bfae9d2622264b04f764"
+checksum = "85c0ba91bf214646b78af3f0bc98178025f20125eebe72c0e3d8074bf6522f72"
 dependencies = [
  "bigdecimal",
  "octofhir-fhirschema",
@@ -2434,9 +2434,9 @@ dependencies = [
 
 [[package]]
 name = "fhir-toolbox"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "034e33dc157cb2b56742232a0bf3d9925604c050582f5f957f2c590be834cf21"
+checksum = "151dd1f30b3d62a3ccfdf2c571534e4186636478ddbd463226d2c742398c579c"
 dependencies = [
  "async-trait",
  "fhir-diff",
@@ -4377,9 +4377,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-canonical-core"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43bd830324783a619279509e23aaf9f97089f63fd9ea08fef38aaf5d8c3f33d5"
+checksum = "70a3f64ce4787a723edc22f4a4632a05d0e6a8991d2bf370b389e3d9c53b75d5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4406,6 +4406,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "tar",
+ "tempfile",
  "thiserror",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
@@ -4463,9 +4464,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a8bb1b746117c410fc27f7fe34d54b602abc3ba1dece7f47c763cd6ead3e5f2"
+checksum = "97ea6ffefbd1292ea628ea98fd135d585061396343a6e27691050797aebbc892"
 dependencies = [
  "indexmap 2.14.2",
  "octofhir-cql-ast",
@@ -4479,9 +4480,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-ast"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e18065fa4a1712fcdb983265166e982390b9fb7a0d83183b3637456313dbd56a"
+checksum = "b4aa2b89ca18345f876ab560a592d4b35020e6818214bb51c12c6ee4d7f73d3d"
 dependencies = [
  "bigdecimal",
  "octofhir-cql-diagnostics",
@@ -4490,9 +4491,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-diagnostics"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d83469a9cd507ee43c7dcb0519dacdb9dcad9bbce473e8d3a958989e15dd6260"
+checksum = "a01ec5f7ea8119718241d6b7b4842b4ae369f49f7336c545739ca75c005f1433"
 dependencies = [
  "serde",
  "thiserror",
@@ -4500,9 +4501,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-elm"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68510d95bae70187ec0d8466a468725828796479125ed08a66140414e70dadb7"
+checksum = "8f7a3a1b4d3030cbcc6e005f41d978b0a1690536fabc539beb18ef878d960818"
 dependencies = [
  "bigdecimal",
  "octofhir-cql-ast",
@@ -4514,9 +4515,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-eval"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ec0a196bdb476922ae6bbdaf77437d546e37a6e7d3b2e802ab972d7eed0186f"
+checksum = "d6617684279929886e348b9490867a6898a26e6671a0acb3f11344ed4f1d7950"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -4537,9 +4538,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-model"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b18497dcd31199c2ec36d033d3800cbb347dbb584a9066107b644df88e9cc970"
+checksum = "2af20ed4d53231a469f04263e5d9f31866f8725f9350a2892b8d732acad3035d"
 dependencies = [
  "async-trait",
  "bigdecimal",
@@ -4556,9 +4557,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-parser"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73bff254ce57c2e1869f14aa4c3cf1f05484da997cae73e1b544c626b7a1153e"
+checksum = "b6b21b2bf3af838aab089433adb3aa998e82dbc98ef94f9f4bcb4db9bc4aae38"
 dependencies = [
  "bigdecimal",
  "octofhir-cql-ast",
@@ -4595,9 +4596,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-cql-types"
-version = "0.2.5"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a1e158a167347be6052f0f52430bd6db1dd1674bd2fccea98cefeac504db639"
+checksum = "56df72983d5fd1633d1cbc3388a5b7d09be84e478387aeb71ae16a79c46b5c8d"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -4983,9 +4984,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-ucum"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d78334a1da0ac53c35b3d833588c52adf8f8ff16e25dff734a2c476db93280c1"
+checksum = "5d1241d6e522b57a8db2684f768a128994d1565f91a5ab3317e0768a0668e97a"
 dependencies = [
  "hashbrown 0.17.1",
  "libm",

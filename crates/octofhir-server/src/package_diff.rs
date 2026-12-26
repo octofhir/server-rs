@@ -133,7 +133,7 @@ async fn compare(
     };
     // Building the effective trees of a large guide takes a while; keep it off the runtime.
     let mut report = tokio::task::spawn_blocking(move || {
-        let (old_pool, new_pool) = Pool::pair(&old, &new);
+        let (old_pool, new_pool) = (Pool::new(&old), Pool::new(&new));
         fhir_diff::diff(&old_id, &old_pool, &new_id, &new_pool, &filter)
     })
     .await
