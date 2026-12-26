@@ -237,12 +237,19 @@ pub async fn create_default_search_indexes(
         let segments = fhirpath_to_jsonb_path(expression, resource_type);
         let table = resource_type.to_lowercase();
 
+        // Replacing an immutable function would leave old GIN keys in place.
+        // Use a separate namespace for component-based Address extractors and indexes.
+        let string_table = if param.element_type_hint.is_address() {
+            format!("v2_{table}")
+        } else {
+            table.clone()
+        };
         // STRING params get the typed-extraction fast path (built ahead of the DDL
         // match so we can record the function name on the registry on success).
         if param.param_type == SearchParameterType::String {
             let annotated = build_annotated_paths_for_param(&param, resource_type, resolver).await;
             if let Some((fn_name, fn_ddl, _)) =
-                build_typed_extract_fn(resource_type, code, &annotated)
+                build_typed_extract_fn(&string_table, code, &annotated)
             {
                 match sqlx_core::raw_sql::raw_sql(AssertSqlSafe(fn_ddl.to_string()))
                     .execute(pool)
@@ -250,7 +257,7 @@ pub async fn create_default_search_indexes(
                 {
                     Ok(_) => {
                         let index_ddl = format!(
-                            "CREATE INDEX IF NOT EXISTS \"idx_{table}_{code}_str\" ON \"{table}\" \
+                            "CREATE INDEX IF NOT EXISTS \"idx_{string_table}_{code}_str\" ON \"{table}\" \
                              USING gin (fhir_text_blob({fn_name}(resource)) gin_trgm_ops)"
                         );
                         match sqlx_core::raw_sql::raw_sql(AssertSqlSafe(index_ddl.to_string()))
@@ -314,7 +321,7 @@ pub async fn create_default_search_indexes(
                 let paths_json =
                     paths_to_json(&extraction_paths(&segments, &param.element_type_hint));
                 format!(
-                    "CREATE INDEX IF NOT EXISTS \"idx_{table}_{code}_str\" ON \"{table}\" \
+                    "CREATE INDEX IF NOT EXISTS \"idx_{string_table}_{code}_str\" ON \"{table}\" \
                      USING gin (fhir_text_blob(fhir_extract_text(resource, '{paths_json}'::jsonb)) gin_trgm_ops)"
                 )
             }

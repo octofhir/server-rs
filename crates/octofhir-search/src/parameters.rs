@@ -277,6 +277,8 @@ pub enum ElementTypeHint {
     Identifier,
     /// HumanName type — use name-specific search (family, given, text)
     HumanName,
+    /// Postal address, searched across individual text components.
+    Address,
     /// CodeableConcept or Coding — use full token search (coding array, code, value)
     Token,
     /// Period type — use period-specific date search (start/end)
@@ -315,6 +317,10 @@ impl ElementTypeHint {
         matches!(self, Self::HumanName) || matches!(self, Self::Array(t) if t == "HumanName")
     }
 
+    pub fn is_address(&self) -> bool {
+        matches!(self, Self::Address) || matches!(self, Self::Array(t) if t == "Address")
+    }
+
     /// Check if this hint is an array of a simple scalar other than boolean
     /// (e.g. `AllergyIntolerance.category`, `code` 0..*).
     pub fn is_simple_scalar_array(&self) -> bool {
@@ -340,6 +346,7 @@ impl ElementTypeHint {
             "boolean" => Self::Boolean,
             "Identifier" => Self::Identifier,
             "HumanName" => Self::HumanName,
+            "Address" => Self::Address,
             "CodeableConcept" | "Coding" => Self::Token,
             "Period" => Self::Period,
             t if SIMPLE_SCALAR_TYPES.contains(&t) => Self::SimpleCode,

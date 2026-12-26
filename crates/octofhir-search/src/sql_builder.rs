@@ -1593,6 +1593,7 @@ pub fn fhirpath_to_jsonb_paths(expression: &str, resource_type: &str) -> Vec<Vec
 /// the matching query predicate (both must derive paths identically so the planner
 /// uses the index). Enum-driven, no string heuristics:
 /// - HumanName -> its searchable text subfields (family/given/prefix/suffix/text)
+/// - Address   -> individual address components, including repeated lines
 /// - Period    -> start/end (date bounds)
 /// - everything else -> the path as-is
 pub fn extraction_paths(segments: &[String], hint: &ElementTypeHint) -> Vec<Vec<String>> {
@@ -1606,6 +1607,19 @@ pub fn extraction_paths(segments: &[String], hint: &ElementTypeHint) -> Vec<Vec<
             .iter()
             .map(|l| with_leaf(l))
             .collect()
+    } else if hint.is_address() {
+        [
+            "text",
+            "line",
+            "city",
+            "district",
+            "state",
+            "postalCode",
+            "country",
+        ]
+        .iter()
+        .map(|l| with_leaf(l))
+        .collect()
     } else if hint.is_period() {
         ["start", "end"].iter().map(|l| with_leaf(l)).collect()
     } else {

@@ -16,6 +16,8 @@ struct Resolver;
 impl octofhir_search::loader::ElementTypeResolver for Resolver {
     async fn resolve(&self, _: &str, path: &str) -> Option<(String, bool)> {
         match path {
+            "address" => Some(("Address".into(), true)),
+            "address.line" => Some(("string".into(), true)),
             "name" => Some(("HumanName".into(), true)),
             "name.family" => Some(("string".into(), false)),
             _ => None,
@@ -738,6 +740,67 @@ async fn string_search_matches_individual_values() {
         &["split"],
     )
     .await;
+
+    registry.register(
+        SearchParameter::new(
+            "address",
+            "urn:test:address",
+            SearchParameterType::String,
+            vec!["Patient".into()],
+        )
+        .with_expression("Patient.address")
+        .with_element_type_hint(ElementTypeHint::from_fhir_type("Address", true)),
+    );
+    for (id, address) in [
+        (
+            "city",
+            json!([{"city":"Springfield","postalCode":"01103","state":"MA","district":"Hampden","country":"US"}]),
+        ),
+        (
+            "line",
+            json!([{"city":"West Springfield"}, {"line":["Main", "Springfield Drive"]}]),
+        ),
+        ("text", json!([{"text":"Spríngfield Center", "use":"work"}])),
+    ] {
+        storage
+            .create(&json!({"resourceType":"Patient","id":id,"address":address}))
+            .await
+            .unwrap();
+    }
+    for indexed in [false, true] {
+        if indexed {
+            let created = octofhir_db_postgres::functional_indexes::create_default_search_indexes(
+                &pool,
+                &registry,
+                &["Patient.address".into()],
+                &Resolver,
+            )
+            .await;
+            assert_eq!(created, 1);
+            assert!(
+                registry
+                    .get("Patient", "address")
+                    .unwrap()
+                    .typed_extract_fn
+                    .is_some()
+            );
+        }
+        for (query, expected) in [
+            ("address=spring", vec!["city", "line", "text"]),
+            ("address:exact=Springfield", vec!["city"]),
+            ("address:exact=Springfield%20Drive", vec!["line"]),
+            ("address:contains=field", vec!["city", "line", "text"]),
+            ("address:contains=Main%20Springfield", vec![]),
+            ("address:contains=work", vec![]),
+            ("address:contains=postalCode", vec![]),
+            ("address=011", vec!["city"]),
+            ("address=Hamp", vec!["city"]),
+            ("address=MA", vec!["city", "line"]),
+            ("address=US", vec!["city"]),
+        ] {
+            assert_search(&pool, &registry, "Patient", query, &expected).await;
+        }
+    }
 }
 
 #[tokio::test]
