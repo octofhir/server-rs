@@ -1235,7 +1235,9 @@ impl PostgresPackageStore {
             FROM fcm.fhirschemas s
             JOIN fcm.packages p ON s.package_name = p.name AND s.package_version = p.version
             WHERE s.content->>'name' = $1 AND s.fhir_version = $2
-            ORDER BY p.priority DESC, s.created_at DESC
+            -- R4 has both Identifier and elementdefinition-identifier named Identifier.
+            ORDER BY (s.url = 'http://hl7.org/fhir/StructureDefinition/' || $1) DESC,
+                p.priority DESC, s.created_at DESC, s.url, s.package_name, s.package_version, s.version
             LIMIT 1
             "#,
         )
@@ -1436,7 +1438,9 @@ impl PostgresPackageStore {
             JOIN fcm.packages p ON s.package_name = p.name AND s.package_version = p.version
             WHERE s.fhir_version = $1
               AND s.schema_type IN ('resource', 'complex-type', 'logical')
-            ORDER BY s.content->>'name', p.priority DESC
+            -- Match get_fhirschema_by_name even when a package defines a namesake extension.
+            ORDER BY s.content->>'name', (s.url = 'http://hl7.org/fhir/StructureDefinition/' || (s.content->>'name')) DESC,
+                p.priority DESC, s.created_at DESC, s.url, s.package_name, s.package_version, s.version
             "#,
         )
         .bind(fhir_version)

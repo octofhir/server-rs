@@ -244,7 +244,8 @@ impl OctoFhirModelProvider {
         let url_key = url.to_string();
         let fhir_version_str = self.fhir_version_str.clone();
         let pool = self.pool.clone();
-        let name_cache = self.cache.clone();
+        // A canonical lookup can return an extension sharing a base type's name.
+        // Only the name resolver may choose the winning schema for that key.
 
         self.url_cache
             .get_with(url_key.clone(), async move {
@@ -255,13 +256,7 @@ impl OctoFhirModelProvider {
                 {
                     Ok(Some(record)) => {
                         match serde_json::from_value::<FhirSchema>(record.content) {
-                            Ok(schema) => {
-                                let schema = Arc::new(schema);
-                                name_cache
-                                    .insert(schema.name.clone(), Some(schema.clone()))
-                                    .await;
-                                Some(schema)
-                            }
+                            Ok(schema) => Some(Arc::new(schema)),
                             Err(e) => {
                                 warn!(
                                     "Failed to deserialize FhirSchema for URL {}: {}",

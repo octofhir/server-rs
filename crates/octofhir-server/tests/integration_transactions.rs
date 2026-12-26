@@ -231,6 +231,36 @@ async fn configured_fhir_version_aliases_preserve_models_search_and_warm_caches(
         .await
         .unwrap();
     let store = PostgresPackageStore::new(pool.clone());
+    // Reproduce the name collision from hl7.fhir.uv.extensions.r4 5.2.0
+    // even when only R4 core (which uses lowercase "identifier") is cached.
+    let extension = "http://hl7.org/fhir/StructureDefinition/elementdefinition-identifier";
+    let changed = query(
+        r#"UPDATE fcm.fhirschemas SET content=jsonb_set(content, '{name}', '"Identifier"')
+           WHERE url=$1 AND fhir_version='R4'"#,
+    )
+    .bind(extension)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(changed.rows_affected() > 0);
+    let provider = octofhir_server::model_provider::OctoFhirModelProvider::new(
+        pool.clone(),
+        octofhir_fhir_model::provider::FhirVersion::R4,
+        2048,
+    );
+    for prime in [false, true] {
+        if prime {
+            provider.invalidate_schema_caches();
+            assert!(provider.prime_cache().await > 0);
+        }
+        let by_url = provider.get_schema_by_url(extension).await.unwrap();
+        assert_eq!(by_url.url, extension);
+        assert_eq!(by_url.name, "Identifier");
+        assert_eq!(
+            provider.get_schema("Identifier").await.unwrap().url,
+            "http://hl7.org/fhir/StructureDefinition/Identifier"
+        );
+    }
     // A short-form embedded package must be included even with a numeric config.
     store
         .load_from_embedded(
