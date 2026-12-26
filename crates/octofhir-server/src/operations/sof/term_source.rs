@@ -75,7 +75,10 @@ impl TerminologySource for ServerTerminology<'_> {
             }));
         }
         let lookup = match stored(self.state, self.context, resource_type, url, version).await {
-            Ok(Lookup::Missing) => packaged(resource_type, url, version).await,
+            Ok(Lookup::Missing) => {
+                packaged_for_release(resource_type, url, version, Some(&self.state.fhir_version))
+                    .await
+            }
             other => other,
         };
         lookup.map_err(|error| ExpansionError::Source(Box::new(error)))
@@ -114,7 +117,10 @@ impl TerminologySource for ServerTerminology<'_> {
             return Ok(found_stored(resource_type, latest));
         }
         Ok(
-            match packaged(resource_type, url, None).await.map_err(source)? {
+            match packaged_for_release(resource_type, url, None, Some(&self.state.fhir_version))
+                .await
+                .map_err(source)?
+            {
                 Lookup::Found(resolved) if !dated_by(&resolved.resource, date) => {
                     Lookup::Ambiguous(format!(
                         "{url} is only available in a version later than the locked date {date}"
@@ -149,7 +155,10 @@ impl ArtifactSource for ServerArtifacts<'_> {
             }
         }
         for resource_type in ["ValueSet", "ConceptMap"] {
-            match packaged(resource_type, url, version).await.map_err(host)? {
+            match packaged_for_release(resource_type, url, version, Some(&self.state.fhir_version))
+                .await
+                .map_err(host)?
+            {
                 Lookup::Found(resolved) => return Ok(resolved),
                 Lookup::Ambiguous(reason) => return Err(not_found(reason)),
                 Lookup::Missing => {}
@@ -353,6 +362,15 @@ pub(crate) async fn packaged(
     url: &str,
     version: Option<&str>,
 ) -> Result<Lookup, OperationError> {
+    packaged_for_release(resource_type, url, version, None).await
+}
+
+async fn packaged_for_release(
+    resource_type: &str,
+    url: &str,
+    version: Option<&str>,
+    release: Option<&str>,
+) -> Result<Lookup, OperationError> {
     let Some(manager) = crate::canonical::get_manager() else {
         return Ok(Lookup::Missing);
     };
@@ -369,6 +387,21 @@ pub(crate) async fn packaged(
     // one artifact.
     let mut candidates: Vec<(Option<String>, Resolved)> = Vec::new();
     for found in result.resources {
+        // SQL on FHIR can pull in a newer core as a transitive dependency.
+        // An unversioned lookup must not silently switch FHIR releases.
+        // Keep explicit canonical versions and non-core IGs available.
+        if version.is_none()
+            && let Some(release) = release
+            && let Some(core_release) = found
+                .index
+                .package_name
+                .strip_prefix("hl7.fhir.")
+                .and_then(|name| name.strip_suffix(".core"))
+            && let Ok(core) = core_release.parse::<octofhir_core::fhir::FhirVersion>()
+            && core.release_name() != release
+        {
+            continue;
+        }
         let content = found.resource.content;
         if !matches_canonical(&content, url, version) {
             continue;
