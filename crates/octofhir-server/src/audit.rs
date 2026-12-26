@@ -574,12 +574,37 @@ impl AuditService {
             return Ok(());
         }
 
-        let event = builder.build();
+        self.store_event(&builder.build()).await
+    }
+
+    /// Use the evented storage transaction so subscribers see every audit row
+    /// after commit. A rejected row must not discard its valid siblings.
+    pub(crate) async fn store_hook_events(&self, events: &[Value]) {
+        if events.len() > 1 {
+            let result = async {
+                let mut tx = self.storage.begin_transaction().await?;
+                tx.create_batch("AuditEvent", events.to_vec()).await?;
+                tx.commit().await
+            }
+            .await;
+            match result {
+                Ok(()) => return,
+                Err(error) => tracing::warn!(%error, count = events.len(),
+                    "Retrying audit events individually with their original IDs"),
+            }
+        }
+        for event in events {
+            // store_event already logs each failure with the audit ID.
+            let _ = self.store_event(event).await;
+        }
+    }
+
+    async fn store_event(&self, event: &Value) -> Result<(), AuditError> {
         let id = event["id"].as_str().unwrap_or_default().to_string();
 
         // Store the AuditEvent resource
         // The event already contains resourceType and id fields
-        match self.storage.create(&event).await {
+        match self.storage.create(event).await {
             Ok(_) => {
                 tracing::debug!(
                     audit_id = %id,

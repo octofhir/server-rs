@@ -2674,6 +2674,38 @@ async fn test_large_transaction_performance() {
         );
     }
 
+    // A burst must still produce one audit resource per created patient.
+    // Check the stored references, not just the total number of events.
+    let pool = sqlx_postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres_url)
+        .await
+        .unwrap();
+    let references = response_entries
+        .iter()
+        .map(|entry| format!("Patient/{}", entry["resource"]["id"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (rows, distinct): (i64, i64) = sqlx_core::query_as::query_as(
+                "SELECT count(*), count(DISTINCT resource #>> '{entity,0,what,reference}')
+                 FROM auditevent WHERE resource #>> '{entity,0,what,reference}' = ANY($1::text[])",
+            )
+            .bind(&references)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if rows >= 50 {
+                assert_eq!((rows, distinct), (50, 50));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("missing resource audit events");
+    pool.close().await;
+
     stop_server(shutdown, handle).await;
 }
 

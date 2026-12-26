@@ -1781,7 +1781,7 @@ async fn build_app_with_runtime(
 
     // AsyncAuditHook: logs resource changes asynchronously as FHIR AuditEvents
     if audit_service.is_enabled() {
-        let audit_hook = AsyncAuditHook::new(audit_service.clone());
+        let audit_hook = AsyncAuditHook::new(audit_service.clone()).with_worker(&background);
         hook_registry.register_resource(Arc::new(audit_hook)).await;
         tracing::debug!("Async audit hook registered");
     }

@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use octofhir_core::events::{HookError, ResourceEvent, ResourceEventType, ResourceHook};
-use tracing::{debug, warn};
+use tokio::sync::mpsc;
+use tracing::debug;
 
 use crate::audit::{AuditAction, AuditEventBuilder, AuditOutcome, AuditService};
 
@@ -26,6 +27,7 @@ use crate::audit::{AuditAction, AuditEventBuilder, AuditOutcome, AuditService};
 /// ```
 pub struct AsyncAuditHook {
     audit_service: Arc<AuditService>,
+    queue: Option<mpsc::Sender<serde_json::Value>>,
 }
 
 impl AsyncAuditHook {
@@ -35,7 +37,37 @@ impl AsyncAuditHook {
     ///
     /// * `audit_service` - The audit service for creating audit events
     pub fn new(audit_service: Arc<AuditService>) -> Self {
-        Self { audit_service }
+        Self {
+            audit_service,
+            queue: None,
+        }
+    }
+
+    /// Drain only events already available. No timer delays isolated writes.
+    pub(crate) fn with_worker(mut self, runtime: &crate::lifecycle::BackgroundRuntime) -> Self {
+        const BATCH: usize = 64;
+        let (sender, mut receiver) = mpsc::channel(1024);
+        let service = self.audit_service.clone();
+        let stop = runtime.cancellation.clone();
+        runtime.spawn_tracked(async move {
+            let mut events = Vec::with_capacity(BATCH);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled(), if !receiver.is_closed() => {
+                        receiver.close();
+                        continue;
+                    }
+                    count = receiver.recv_many(&mut events, BATCH) => {
+                        if count == 0 { break; }
+                    }
+                }
+                service.store_hook_events(&events).await;
+                events.clear();
+            }
+        });
+        self.queue = Some(sender);
+        self
     }
 }
 
@@ -76,19 +108,24 @@ impl ResourceHook for AsyncAuditHook {
                 None,
             );
 
-        // Log the event asynchronously (fire-and-forget)
-        let audit_service = self.audit_service.clone();
-        tokio::spawn(async move {
-            if let Err(e) = audit_service.log(audit_builder).await {
-                warn!(error = %e, "Failed to log audit event");
+        let event_body = audit_builder.build();
+        // The dispatcher already runs each hook in a separate task. A full
+        // or closed queue falls back to that task instead of losing an event.
+        if let Some(queue) = &self.queue {
+            if let Err(error) = queue.try_send(event_body) {
+                self.audit_service
+                    .store_hook_events(&[error.into_inner()])
+                    .await;
             }
-        });
+        } else {
+            self.audit_service.store_hook_events(&[event_body]).await;
+        }
 
         debug!(
             resource_type = %event.resource_type,
             resource_id = %event.resource_id,
             action = ?action,
-            "Audit event queued"
+            "Audit event handled"
         );
 
         Ok(())
@@ -106,12 +143,59 @@ impl std::fmt::Debug for AsyncAuditHook {
 #[cfg(test)]
 mod tests {
 
-    // Note: Full tests require mock AuditService.
-    // Basic tests for matching logic.
+    use super::*;
+    use octofhir_db_postgres::{PostgresStorage, SchemaManager};
+    use testcontainers::{ImageExt, runners::AsyncRunner};
 
-    #[test]
-    fn test_resource_type_matching() {
-        // Async audit hook should match all resource types
-        // (actual filtering done by audit config)
+    #[tokio::test]
+    async fn shutdown_drains_audit_queue_and_duplicate_ids_do_not_drop_siblings() {
+        let postgres = testcontainers_modules::postgres::Postgres::default()
+            .with_tag("18-alpine")
+            .start()
+            .await
+            .unwrap();
+        let port = postgres.get_host_port_ipv4(5432).await.unwrap();
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        let pool = sqlx_postgres::PgPool::connect(&url).await.unwrap();
+        octofhir_db_postgres::migrations::run(&pool, &url)
+            .await
+            .unwrap();
+        SchemaManager::ensure_archive_function(&pool).await.unwrap();
+        SchemaManager::new(pool.clone())
+            .create_resource_schema("AuditEvent")
+            .await
+            .unwrap();
+        let service = Arc::new(AuditService::new(
+            Arc::new(PostgresStorage::from_pool(pool.clone())),
+            true,
+            Default::default(),
+        ));
+        let runtime = crate::lifecycle::BackgroundRuntime::default();
+        let hook = AsyncAuditHook::new(service).with_worker(&runtime);
+        let queue = hook.queue.as_ref().unwrap();
+        // The current-thread runtime cannot run the worker until we yield.
+        // The first group fails on a duplicate, the next must still commit.
+        for i in 0..=70 {
+            let mut body = AuditEventBuilder::new(AuditAction::ResourceCreate)
+                .system()
+                .build();
+            body["id"] = format!("audit-{}", i.max(1)).into();
+            queue.try_send(body).unwrap();
+        }
+        runtime.stop();
+        tokio::time::timeout(std::time::Duration::from_secs(10), runtime.wait())
+            .await
+            .unwrap();
+        let (rows, revisions): (i64, i64) = sqlx_core::query_as::query_as(
+            "SELECT count(*), count(DISTINCT txid) FROM auditevent WHERE id LIKE 'audit-%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 70);
+        assert!(
+            revisions < rows,
+            "the second group should share one revision"
+        );
     }
 }
