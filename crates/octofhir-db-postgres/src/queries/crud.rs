@@ -887,6 +887,60 @@ pub async fn update_snapshot(
     resource: &Value,
     if_match: Option<&str>,
 ) -> Result<octofhir_storage::RawUpdatedResource, StorageError> {
+    type Row = (
+        String,
+        i64,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        String,
+        i64,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        Value,
+    );
+    let (resource_type, row) = update_row::<Row>(pool, resource, if_match, true).await?;
+    let (
+        id,
+        version,
+        created,
+        updated,
+        resource_json,
+        old_version,
+        old_created,
+        old_updated,
+        old_resource,
+    ) = row;
+    Ok(octofhir_storage::RawUpdatedResource {
+        previous: StoredResource {
+            id: id.clone(),
+            version_id: old_version.to_string(),
+            resource_type: resource_type.into(),
+            resource: old_resource,
+            created_at: chrono_to_time(old_created),
+            last_updated: chrono_to_time(old_updated),
+        },
+        stored: RawStoredResource {
+            id,
+            version_id: version.to_string(),
+            resource_type: resource_type.into(),
+            resource_json,
+            created_at: chrono_to_time(created),
+            last_updated: chrono_to_time(updated),
+        },
+    })
+}
+
+/// Keep the locking CTE even for a current-only result. Allocate the revision
+/// after taking the live row lock so concurrent writers cannot reorder versions.
+async fn update_row<'a, Row>(
+    pool: &PgPool,
+    resource: &'a Value,
+    if_match: Option<&str>,
+    with_previous: bool,
+) -> Result<(&'a str, Row), StorageError>
+where
+    Row: Send + Unpin + for<'r> sqlx_core::from_row::FromRow<'r, sqlx_postgres::PgRow>,
+{
     let resource_type = resource["resourceType"]
         .as_str()
         .ok_or_else(|| StorageError::invalid_resource("Missing or invalid resourceType field"))?;
@@ -902,26 +956,24 @@ pub async fn update_snapshot(
         (Some(_), None) => "AND FALSE",
         (None, _) => "",
     };
+    // The history trigger archives the OLD transition table independently.
+    // Only event/snapshot callers need the old body sent back over the wire.
+    let (lock_columns, old_columns) = if with_previous {
+        (
+            ", created_at, updated_at, resource",
+            ", p.txid, p.created_at, p.updated_at, p.resource",
+        )
+    } else {
+        ("", "")
+    };
     let sql = format!(
         r#"WITH previous AS MATERIALIZED (
-               SELECT id, txid, created_at, updated_at, resource FROM "{table}"
+               SELECT id, txid{lock_columns} FROM "{table}"
                WHERE id = $1 AND status != 'deleted' FOR UPDATE
            ), new_tx AS MATERIALIZED (SELECT nextval('_transaction_txid_seq') AS txid FROM previous)
            UPDATE "{table}" AS t SET txid = new_tx.txid, resource = $2::jsonb, ucum = $3::jsonb, status = 'updated'
            FROM previous AS p, new_tx WHERE t.id = p.id {version_check}
-           RETURNING t.id, t.txid, t.created_at, t.updated_at, t.resource::text,
-                     p.txid, p.created_at, p.updated_at, p.resource"#
-    );
-    type Row = (
-        String,
-        i64,
-        DateTime<Utc>,
-        DateTime<Utc>,
-        String,
-        i64,
-        DateTime<Utc>,
-        DateTime<Utc>,
-        Value,
+           RETURNING t.id, t.txid, t.created_at, t.updated_at, t.resource::text{old_columns}"#
     );
     let mut statement = query_as(AssertSqlSafe(sql))
         .bind(id)
@@ -934,36 +986,8 @@ pub async fn update_snapshot(
         .fetch_optional(pool)
         .await
         .map_err(|error| mutation_error(error, "Failed to update resource"))?;
-    if let Some((
-        id,
-        version,
-        created,
-        updated,
-        resource_json,
-        old_version,
-        old_created,
-        old_updated,
-        old_resource,
-    )) = row
-    {
-        return Ok(octofhir_storage::RawUpdatedResource {
-            previous: StoredResource {
-                id: id.clone(),
-                version_id: old_version.to_string(),
-                resource_type: resource_type.into(),
-                resource: old_resource,
-                created_at: chrono_to_time(old_created),
-                last_updated: chrono_to_time(old_updated),
-            },
-            stored: RawStoredResource {
-                id,
-                version_id: version.to_string(),
-                resource_type: resource_type.into(),
-                resource_json,
-                created_at: chrono_to_time(created),
-                last_updated: chrono_to_time(updated),
-            },
-        });
+    if let Some(row) = row {
+        return Ok((resource_type, row));
     }
     if let Some(expected) = if_match {
         let current: Option<i64> = query_scalar(AssertSqlSafe(format!(
@@ -988,8 +1012,7 @@ pub async fn update(
     resource: &Value,
     if_match: Option<&str>,
 ) -> Result<StoredResource, StorageError> {
-    let updated = update_snapshot(pool, resource, if_match).await?;
-    let stored = updated.stored;
+    let stored = update_raw(pool, resource, if_match).await?;
     Ok(StoredResource {
         resource: serde_json::from_str(&stored.resource_json)
             .map_err(|error| StorageError::internal(format!("Invalid stored JSON: {error}")))?,
@@ -1006,12 +1029,22 @@ pub async fn update_raw(
     resource: &Value,
     if_match: Option<&str>,
 ) -> Result<RawStoredResource, StorageError> {
-    Ok(update_snapshot(pool, resource, if_match).await?.stored)
+    type Row = (String, i64, DateTime<Utc>, DateTime<Utc>, String);
+    let (resource_type, (id, version, created, updated, resource_json)) =
+        update_row::<Row>(pool, resource, if_match, false).await?;
+    Ok(RawStoredResource {
+        id,
+        version_id: version.to_string(),
+        resource_type: resource_type.into(),
+        resource_json,
+        created_at: chrono_to_time(created),
+        last_updated: chrono_to_time(updated),
+    })
 }
 
 /// Soft deletes a FHIR resource.
 ///
-/// The row is physically removed from the live table; the `BEFORE DELETE`
+/// The row is physically removed from the live table; the statement-level
 /// history trigger archives the final version into `{table}_history`, which is
 /// what makes a later GET return 410 Gone (row absent from live, present in
 /// history) rather than 404. Keeping deleted rows in the live table would let
@@ -1022,9 +1055,7 @@ pub async fn update_raw(
 /// Per FHIR spec, delete is idempotent - deleting a non-existent or
 /// already deleted resource returns success (204 No Content).
 pub async fn delete(pool: &PgPool, resource_type: &str, id: &str) -> Result<(), StorageError> {
-    delete_returning_previous(pool, resource_type, id)
-        .await
-        .map(|_| ())
+    delete_without_snapshot(pool, resource_type, id).await
 }
 
 /// Permanently removes one resource: its live row, if any, and every stored version.
@@ -1194,12 +1225,7 @@ pub async fn delete_returning_previous(
             .bind(id)
             .fetch_optional(pool)
             .await
-            .map_err(|e| {
-                if e.to_string().contains("does not exist") {
-                    return StorageError::internal(format!("Table does not exist: {e}"));
-                }
-                mutation_error(e, "Failed to delete resource")
-            })?;
+            .map_err(delete_error)?;
     Ok(row.map(
         |(id, txid, created_at, updated_at, resource)| StoredResource {
             id,
@@ -1717,7 +1743,7 @@ pub async fn update_batch_with_tx(
 ///
 /// One `DELETE ... WHERE id = ANY(...)` round-trip replaces N single-row
 /// deletes. As with [`delete_with_tx`], the live row is physically removed and
-/// the BEFORE DELETE trigger archives the final version to history. Ids that
+/// the history trigger archives the final version to history. Ids that
 /// do not exist are ignored — FHIR delete is idempotent.
 /// RETURNING supplies actual deleted identities without a separate lookup.
 pub async fn delete_batch_with_tx(
@@ -1822,6 +1848,20 @@ pub async fn update_with_tx_snapshot(
     txid: Option<i64>,
 ) -> Result<octofhir_storage::UpdatedResource, StorageError> {
     lock_resource_writes(tx, false).await?;
+    Ok(update_locked_row(tx, resource, if_match, txid, false)
+        .await?
+        .0)
+}
+
+/// Caller holds the shared write gate for the lifetime of this transaction.
+/// Only the transaction wrapper shares a newly allocated revision with later writes.
+pub(crate) async fn update_locked_row(
+    tx: &mut PgTransaction<'_>,
+    resource: &Value,
+    if_match: Option<&str>,
+    txid: Option<i64>,
+    share_revision: bool,
+) -> Result<(octofhir_storage::UpdatedResource, i64), StorageError> {
     let resource_type = resource["resourceType"]
         .as_str()
         .ok_or_else(|| StorageError::invalid_resource("Missing resourceType"))?;
@@ -1843,15 +1883,16 @@ pub async fn update_with_tx_snapshot(
     };
     let version = match txid {
         Some(_) => format!("${next_param}::bigint"),
+        None if share_revision => "set_config('octofhir.write_version', nextval('_transaction_txid_seq')::text, true)::bigint".to_string(),
         None => "nextval('_transaction_txid_seq')".to_string(),
     };
     let sql = format!(
         r#"WITH previous AS MATERIALIZED (
         SELECT id, txid, created_at, updated_at, resource FROM "{table}" WHERE id=$1 AND status!='deleted' FOR UPDATE
-    ), new_tx AS MATERIALIZED (SELECT {version} AS txid FROM previous)
-    UPDATE "{table}" AS t SET txid=new_tx.txid,
+    )
+    UPDATE "{table}" AS t SET txid={version},
         resource = $2::jsonb, ucum = $3::jsonb, status = 'updated'
-    FROM previous AS p, new_tx WHERE t.id=p.id {version_check}
+    FROM previous AS p WHERE t.id=p.id {version_check}
     RETURNING t.id, t.txid, t.created_at, t.updated_at, t.resource, p.txid, p.created_at, p.updated_at, p.resource"#
     );
     type Row = (
@@ -1891,24 +1932,27 @@ pub async fn update_with_tx_snapshot(
         old_resource,
     )) = row
     {
-        return Ok(octofhir_storage::UpdatedResource {
-            previous: StoredResource {
-                id: id.clone(),
-                version_id: old_version.to_string(),
-                resource_type: resource_type.into(),
-                resource: old_resource,
-                created_at: chrono_to_time(old_created),
-                last_updated: chrono_to_time(old_updated),
+        return Ok((
+            octofhir_storage::UpdatedResource {
+                previous: StoredResource {
+                    id: id.clone(),
+                    version_id: old_version.to_string(),
+                    resource_type: resource_type.into(),
+                    resource: old_resource,
+                    created_at: chrono_to_time(old_created),
+                    last_updated: chrono_to_time(old_updated),
+                },
+                stored: StoredResource {
+                    id,
+                    version_id: version.to_string(),
+                    resource_type: resource_type.into(),
+                    resource,
+                    created_at: chrono_to_time(created),
+                    last_updated: chrono_to_time(updated),
+                },
             },
-            stored: StoredResource {
-                id,
-                version_id: version.to_string(),
-                resource_type: resource_type.into(),
-                resource,
-                created_at: chrono_to_time(created),
-                last_updated: chrono_to_time(updated),
-            },
-        });
+            version,
+        ));
     }
     if let Some(expected) = if_match {
         let current: Option<i64> = query_scalar(AssertSqlSafe(format!(
@@ -1928,38 +1972,40 @@ pub async fn update_with_tx_snapshot(
     Err(StorageError::not_found(resource_type, id))
 }
 
-/// Deletes a resource within a transaction.
-///
-/// When `txid` is `Some(t)`, the provided transaction id is reused. Otherwise
-/// a new `_transaction` row is allocated via CTE.
+/// Deletes a resource within a transaction. The transaction wrapper has
+/// already set octofhir.write_version for the history trigger.
 pub async fn delete_with_tx(
     tx: &mut PgTransaction<'_>,
     resource_type: &str,
     id: &str,
-    txid: Option<i64>,
+    _txid: Option<i64>,
+) -> Result<(), StorageError> {
+    delete_without_snapshot(&mut **tx, resource_type, id).await
+}
+
+// Keep DELETE RETURNING for event consumers only. Both paths run the same
+// history trigger, including the separate tombstone for each actual deletion.
+async fn delete_without_snapshot<'c>(
+    executor: impl sqlx_postgres::PgExecutor<'c>,
+    resource_type: &str,
+    id: &str,
 ) -> Result<(), StorageError> {
     let table = SchemaManager::table_name(resource_type);
-
-    // Physically remove the live row; the BEFORE DELETE trigger archives the
-    // final version to history (see `delete` for why deleted rows must not stay
-    // in the live table). `txid` is unused now — the archived version keeps its
-    // own version id and nothing new is written to the live table.
-    let _ = txid;
-    let sql = format!(r#"DELETE FROM "{table}" WHERE id = $1"#);
-
-    let _result = query(AssertSqlSafe(sql.to_string()))
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("does not exist") {
-                return StorageError::internal(format!("Table does not exist: {e}"));
-            }
-            mutation_error(e, "Failed to delete resource")
-        })?;
-
-    // Per FHIR spec: delete is idempotent
+    query(AssertSqlSafe(format!(
+        r#"DELETE FROM "{table}" WHERE id = $1"#
+    )))
+    .bind(id)
+    .execute(executor)
+    .await
+    .map_err(delete_error)?;
     Ok(())
+}
+
+fn delete_error(error: sqlx_core::error::Error) -> StorageError {
+    if error.to_string().contains("does not exist") {
+        return StorageError::internal(format!("Table does not exist: {error}"));
+    }
+    mutation_error(error, "Failed to delete resource")
 }
 
 /// Reads a resource within a transaction.

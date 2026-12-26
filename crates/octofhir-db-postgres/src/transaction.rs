@@ -6,9 +6,11 @@
 
 use async_trait::async_trait;
 use serde_json::Value;
+use sqlx_core::query_as::query_as;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_postgres::PgTransaction;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 
 use octofhir_search::SearchParameterRegistry;
@@ -38,6 +40,9 @@ pub struct PostgresTransaction {
     /// Shared resource revision, allocated on the first mutation or reserved
     /// during planning. DELETE triggers read it from octofhir.write_version.
     txid: Mutex<Option<i64>>,
+    // Accessed under the transaction mutex. PostgreSQL releases this gate
+    // only when the entire transaction ends.
+    write_gate_held: AtomicBool,
 }
 
 impl PostgresTransaction {
@@ -50,6 +55,7 @@ impl PostgresTransaction {
             tx: Mutex::new(Some(Box::new(tx))),
             search_registry,
             txid: Mutex::new(None),
+            write_gate_held: AtomicBool::new(false),
         }
     }
 }
@@ -275,8 +281,14 @@ impl Transaction for PostgresTransaction {
             .as_deref_mut()
             .ok_or_else(|| StorageError::transaction_error("Transaction already completed"))?;
         let mut txid_guard = self.txid.lock().await;
-        let txid = ensure_txid(&mut txid_guard, tx).await?;
-        queries::crud::update_with_tx_snapshot(tx, resource, if_match, Some(txid)).await
+        if !self.write_gate_held.load(Ordering::Relaxed) {
+            queries::crud::lock_resource_writes(tx, false).await?;
+            self.write_gate_held.store(true, Ordering::Relaxed);
+        }
+        let (updated, version) =
+            queries::crud::update_locked_row(tx, resource, if_match, *txid_guard, true).await?;
+        *txid_guard = Some(version);
+        Ok(updated)
     }
 
     async fn delete(&mut self, resource_type: &str, id: &str) -> Result<(), StorageError> {
@@ -330,7 +342,9 @@ impl Transaction for PostgresTransaction {
         let tx = guard
             .as_deref_mut()
             .ok_or_else(|| StorageError::transaction_error("Transaction already completed"))?;
-        queries::crud::read_with_tx_for_update(tx, resource_type, id).await
+        let current = queries::crud::read_with_tx_for_update(tx, resource_type, id).await?;
+        self.write_gate_held.store(true, Ordering::Relaxed);
+        Ok(current)
     }
 
     async fn read_many_for_update(
@@ -464,7 +478,7 @@ impl Transaction for PostgresTransaction {
             .as_deref_mut()
             .ok_or_else(|| StorageError::transaction_error("Transaction already completed"))?;
         let mut version = self.txid.lock().await;
-        let metadata = if let Some(planned) = planned {
+        let (revision, stamp) = if let Some(planned) = planned {
             let requested = planned
                 .version_id
                 .parse::<i64>()
@@ -478,26 +492,30 @@ impl Transaction for PostgresTransaction {
                     "Write metadata already allocated",
                 ));
             }
-            *version = Some(requested);
-            planned.clone()
+            (Some(requested), Some(planned.last_updated.as_str()))
         } else {
-            let id = ensure_txid(&mut version, tx).await?;
-            let timestamp: String = query_scalar(
-                "SELECT to_char(date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
-            ).fetch_one(&mut **tx).await
-                .map_err(|e| StorageError::internal(format!("Metadata reservation failed: {e}")))?;
-            octofhir_storage::TransactionWriteMetadata {
-                version_id: id.to_string(),
-                last_updated: timestamp,
-            }
+            (*version, None)
         };
-        let _: String = query_scalar("SELECT set_config('octofhir.write_timestamp', $1, true), set_config('octofhir.write_version', $2, true)")
-            .bind(&metadata.last_updated)
-            .bind(&metadata.version_id)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|e| StorageError::internal(format!("Metadata reservation failed: {e}")))?;
-        Ok(metadata)
+        // Return exactly what the triggers will see. COALESCE short-circuits
+        // nextval for both replayed plans and transactions that already wrote.
+        let (allocated, last_updated): (i64, String) = query_as(
+            r#"SELECT
+                set_config('octofhir.write_version',
+                    COALESCE($1::bigint, nextval('_transaction_txid_seq'))::text, true)::bigint,
+                set_config('octofhir.write_timestamp',
+                    COALESCE($2::text, to_char(date_trunc('milliseconds', statement_timestamp())
+                        AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')), true)"#,
+        )
+        .bind(revision)
+        .bind(stamp)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| StorageError::internal(format!("Metadata reservation failed: {e}")))?;
+        *version = Some(allocated);
+        Ok(octofhir_storage::TransactionWriteMetadata {
+            version_id: allocated.to_string(),
+            last_updated,
+        })
     }
 
     async fn search_proposed_conditional_batch(

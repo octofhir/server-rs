@@ -2724,6 +2724,115 @@ async fn stale_reserved_metadata_cannot_reorder_update_or_delete_revisions() {
 }
 
 #[tokio::test]
+async fn writes_without_snapshots_keep_history_and_if_match_errors() {
+    use octofhir_storage::StorageError;
+    let (_container, pool, registry) = setup().await;
+    let storage = PostgresStorage::from_pool(pool.clone());
+    storage.search_registry_slot().set(registry).unwrap();
+    let mut body = json!({"resourceType":"Patient","id":"lean-update","active":true});
+    let first = storage.create(&body).await.unwrap();
+    body["active"] = json!(false);
+    let raw = storage
+        .update_raw(&body, Some(&first.version_id))
+        .await
+        .unwrap();
+    let saved: Value = serde_json::from_str(&raw.resource_json).unwrap();
+    assert_eq!(saved["meta"]["versionId"], raw.version_id);
+    assert_eq!(saved["active"], false);
+
+    for stale in [first.version_id.clone(), format!("0{}", raw.version_id)] {
+        assert!(matches!(
+            storage.update_raw(&body, Some(&stale)).await,
+            Err(StorageError::VersionConflict { expected, actual })
+                if expected == stale && actual == raw.version_id
+        ));
+    }
+    body["active"] = json!(true);
+    let last = storage.update(&body, Some(&raw.version_id)).await.unwrap();
+    storage.delete("Patient", &first.id).await.unwrap();
+    storage.delete("Patient", &first.id).await.unwrap();
+    assert!(matches!(
+        storage.update_raw(&body, None).await,
+        Err(StorageError::NotFound { .. })
+    ));
+    let history: Vec<(String, String, Value)> = sqlx_core::query_as::query_as(
+        "SELECT txid::text, status::text, resource FROM patient_history WHERE id=$1 ORDER BY patient_history.txid",
+    )
+    .bind(&first.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0].0, first.version_id);
+    assert_eq!(history[1].0, raw.version_id);
+    assert_eq!(history[1].2, saved);
+    assert_eq!(history[2].0, last.version_id);
+    assert_eq!(history[3].1, "deleted");
+}
+
+#[tokio::test]
+async fn repeated_metadata_reservation_matches_insert_and_tombstone() {
+    let (_container, pool, registry) = setup().await;
+    let storage = PostgresStorage::from_pool(pool.clone());
+    storage.search_registry_slot().set(registry).unwrap();
+    storage
+        .create(&json!({"resourceType":"Patient","id":"reserved-delete"}))
+        .await
+        .unwrap();
+    let mut tx = storage.begin_transaction().await.unwrap();
+    let first = tx.reserve_write_metadata(None).await.unwrap();
+    let repeated = tx.reserve_write_metadata(None).await.unwrap();
+    assert_eq!(first.version_id, repeated.version_id);
+    tx.delete("Patient", "reserved-delete").await.unwrap();
+    let live = tx
+        .create(&json!({"resourceType":"Patient","id":"reserved-insert"}))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(live.version_id, repeated.version_id);
+    assert_eq!(live.resource["meta"]["lastUpdated"], repeated.last_updated);
+    let deleted: (String, String) = sqlx_core::query_as::query_as(
+        "SELECT txid::text, resource->'meta'->>'lastUpdated' FROM patient_history WHERE id='reserved-delete' AND status='deleted'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(deleted, (repeated.version_id, repeated.last_updated));
+
+    // A first UPDATE also establishes the revision for later INSERT and DELETE.
+    storage
+        .create(&json!({"resourceType":"Patient","id":"delete-after-update"}))
+        .await
+        .unwrap();
+    let mut tx = storage.begin_transaction().await.unwrap();
+    let previous = tx
+        .read_for_update("Patient", "reserved-insert")
+        .await
+        .unwrap()
+        .unwrap();
+    let updated = tx
+        .update_with_snapshot(
+            &json!({"resourceType":"Patient","id":"reserved-insert","active":true}),
+            Some(&previous.version_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.previous.version_id, previous.version_id);
+    assert_ne!(updated.stored.version_id, previous.version_id);
+    tx.delete("Patient", "delete-after-update").await.unwrap();
+    let inserted = tx
+        .create(&json!({"resourceType":"Patient","id":"insert-after-update"}))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let tombstone: String = query_scalar(
+        "SELECT txid::text FROM patient_history WHERE id='delete-after-update' AND status='deleted'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(updated.stored.version_id, tombstone);
+    assert_eq!(inserted.version_id, tombstone);
+}
+
+#[tokio::test]
 async fn ordinary_transaction_cannot_reorder_retained_revisions() {
     use octofhir_storage::StorageError;
     let (_container, pool, registry) = setup().await;
