@@ -3033,9 +3033,10 @@ async fn initialize_auth_state(
     Ok(AuthState::new(
         jwt_service,
         client_storage,
-        revoked_token_storage,
+        revoked_token_storage.clone(),
         user_storage,
     )
+    .with_access_lookup(revoked_token_storage)
     .with_cookie_config(cfg.auth.cookie.clone())
     .with_audiences(vec![
         cfg.base_url(),

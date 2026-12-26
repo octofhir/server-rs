@@ -22,14 +22,28 @@ use std::sync::Arc;
 
 use crate::config::CookieConfig;
 use crate::error::AuthError;
-use crate::storage::{ClientStorage, RevokedTokenStorage, UserStorage};
+use crate::storage::{ClientStorage, RevokedTokenStorage, User, UserStorage};
 use crate::token::jwt::{AccessTokenClaims, JwtService};
+use crate::types::Client;
 use axum::{
     extract::{FromRef, FromRequestParts},
     http::{header::AUTHORIZATION, header::COOKIE, request::Parts},
 };
 
 use super::types::{AuthContext, UserContext};
+
+/// Read all mutable inputs to bearer authentication from one authoritative snapshot.
+/// Implementations must reject revoked tokens and never cache permissions across requests.
+#[async_trait::async_trait]
+pub trait AccessLookup: Send + Sync {
+    /// Return the current client and optional delegated user, or TokenRevoked.
+    async fn load(
+        &self,
+        jti: &str,
+        client_id: &str,
+        user_id: Option<&str>,
+    ) -> Result<(Option<Client>, Option<User>), AuthError>;
+}
 
 // =============================================================================
 // Auth State
@@ -75,6 +89,9 @@ pub struct AuthState {
     /// Resource server audiences, supplied from trusted configuration.
     /// Empty keeps this reusable extractor unconfigured for audience checking.
     pub accepted_audiences: Vec<String>,
+
+    /// Optional combined lookup when all three stores use the same database.
+    pub access_lookup: Option<Arc<dyn AccessLookup>>,
 }
 
 impl AuthState {
@@ -92,7 +109,14 @@ impl AuthState {
             user_storage,
             cookie_config: CookieConfig::default(),
             accepted_audiences: Vec::new(),
+            access_lookup: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_access_lookup(mut self, lookup: Arc<dyn AccessLookup>) -> Self {
+        self.access_lookup = Some(lookup);
+        self
     }
 
     #[must_use]
@@ -134,10 +158,24 @@ impl AuthState {
         claims: Arc<AccessTokenClaims>,
     ) -> Result<AuthContext, AuthError> {
         self.validate_access_claims(&claims)?;
-        let client = self
-            .client_storage
-            .find_by_client_id(&claims.client_id)
-            .await?
+        let user_id = (claims.sub != claims.client_id).then_some(claims.sub.as_str());
+        let (client, user) = if let Some(lookup) = &self.access_lookup {
+            lookup.load(&claims.jti, &claims.client_id, user_id).await?
+        } else {
+            if self.revoked_token_storage.is_revoked(&claims.jti).await? {
+                return Err(AuthError::TokenRevoked);
+            }
+            let client = self
+                .client_storage
+                .find_by_client_id(&claims.client_id)
+                .await?;
+            let user = match user_id {
+                Some(id) => self.user_storage.find_by_id(id).await?,
+                None => None,
+            };
+            (client, user)
+        };
+        let client = client
             .filter(|client| client.active)
             .ok_or_else(|| AuthError::invalid_token("Client is unavailable"))?;
         if !claims
@@ -149,7 +187,10 @@ impl AuthState {
                 "Access token exceeds current client permissions",
             ));
         }
-        let user = load_user_context(self, &claims).await?;
+        let user = match user_id {
+            Some(id) => Some(current_user(id, user)?),
+            None => None,
+        };
         Ok(AuthContext {
             patient: claims.patient.clone(),
             encounter: claims.encounter.clone(),
@@ -255,14 +296,6 @@ where
             })?
             .claims;
 
-        auth_state.validate_access_claims(&claims)?;
-        if auth_state
-            .revoked_token_storage
-            .is_revoked(&claims.jti)
-            .await?
-        {
-            return Err(AuthError::TokenRevoked);
-        }
         let auth_context = auth_state.load_current_context(Arc::new(claims)).await?;
 
         tracing::debug!(
@@ -276,42 +309,20 @@ where
     }
 }
 
-/// Loads user context from the token's subject claim.
-async fn load_user_context(
-    state: &AuthState,
-    claims: &AccessTokenClaims,
-) -> Result<Option<UserContext>, AuthError> {
-    // Subject claim contains the user ID
-    let user_id = &claims.sub;
-
-    // Client credentials have the client as subject and no user delegation.
-    if user_id == &claims.client_id {
-        return Ok(None);
+fn current_user(id: &str, user: Option<User>) -> Result<UserContext, AuthError> {
+    let user = user.ok_or_else(|| AuthError::invalid_token("User delegation is unavailable"))?;
+    if !user.active || user.id != id {
+        return Err(AuthError::invalid_token("User is inactive or unavailable"));
     }
-    if user_id.is_empty() {
-        return Err(AuthError::invalid_token("Missing token subject"));
-    }
-
-    // Load user from storage
-    match state.user_storage.find_by_id(user_id).await? {
-        Some(user) => {
-            if !user.active {
-                tracing::warn!(user_id = %user_id, "Inactive user");
-                return Err(AuthError::invalid_token("User is inactive"));
-            }
-
-            Ok(Some(UserContext {
-                id: user.id,
-                username: user.username,
-                name: user.name,
-                email: user.email,
-                fhir_user: user.fhir_user,
-                roles: user.roles,
-                attributes: user.attributes,
-            }))
-        }
-        None => Err(AuthError::invalid_token("User delegation is unavailable")),
-    }
+    Ok(UserContext {
+        id: user.id,
+        username: user.username,
+        name: user.name,
+        email: user.email,
+        fhir_user: user.fhir_user,
+        roles: user.roles,
+        attributes: user.attributes,
+    })
 }
 
 // =============================================================================

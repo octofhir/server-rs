@@ -113,6 +113,44 @@ impl ArcRevokedTokenStorage {
     }
 }
 
+/// Read revocation and both principals on the primary in one statement.
+/// An absent subject denotes client credentials. Never match a deleted row.
+#[async_trait]
+impl octofhir_auth::middleware::auth::AccessLookup for ArcRevokedTokenStorage {
+    async fn load(
+        &self,
+        jti: &str,
+        client_id: &str,
+        user_id: Option<&str>,
+    ) -> AuthResult<(Option<Client>, Option<User>)> {
+        let (revoked, client, user): (bool, Option<serde_json::Value>, Option<serde_json::Value>) =
+            sqlx_core::query_as::query_as(
+                r#"SELECT EXISTS (SELECT 1 FROM revokedtoken WHERE resource->>'jti' = $1),
+                          (SELECT resource FROM client WHERE resource->>'clientId' = $2 AND status != 'deleted'),
+                          (SELECT resource FROM "user" WHERE id = $3 AND status != 'deleted')"#,
+            )
+            .bind(jti).bind(client_id).bind(user_id)
+            .fetch_one(&*self.pool).await
+            .map_err(|e| AuthError::storage(e.to_string()))?;
+        if revoked {
+            return Err(AuthError::TokenRevoked);
+        }
+        let client = client
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| AuthError::storage(format!("Failed to deserialize client: {e}")))?;
+        let user = if let (Some(id), Some(body)) = (user_id, user) {
+            let mut user: User = serde_json::from_value(body)
+                .map_err(|e| AuthError::storage(format!("Failed to deserialize user: {e}")))?;
+            user.id = id.to_owned();
+            Some(user)
+        } else {
+            None
+        };
+        Ok((client, user))
+    }
+}
+
 #[async_trait]
 impl RevokedTokenStorageTrait for ArcRevokedTokenStorage {
     async fn revoke(&self, jti: &str, expires_at: OffsetDateTime) -> AuthResult<()> {

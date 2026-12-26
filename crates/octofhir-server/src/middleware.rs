@@ -380,7 +380,7 @@ async fn handle_basic_auth(
 ///
 /// Uses a two-level caching strategy:
 /// 1. **JWT Cache**: Check if token signature was recently verified (avoids crypto)
-/// 2. **Auth Cache**: Check if auth context is cached by JTI (avoids DB queries)
+/// 2. **Auth Cache**: Publish the refreshed context for downstream consumers
 ///
 /// Cache lookup flow:
 /// 1. Check JWT cache by token hash -> get verified claims if cached
@@ -420,16 +420,13 @@ async fn validate_token(
         decoded_claims
     };
 
-    state.validate_access_claims(&claims)?;
-    if state.revoked_token_storage.is_revoked(&claims.jti).await? {
-        auth_cache.invalidate(&claims.jti).await;
-        jwt_cache.invalidate(token);
-        return Err(octofhir_auth::AuthError::TokenRevoked);
-    }
     let jti = claims.jti.clone();
     let auth_context = match state.load_current_context(claims).await {
         Ok(context) => context,
         Err(error) => {
+            if matches!(error, octofhir_auth::AuthError::TokenRevoked) {
+                jwt_cache.invalidate(token);
+            }
             auth_cache.invalidate(&jti).await;
             return Err(error);
         }
