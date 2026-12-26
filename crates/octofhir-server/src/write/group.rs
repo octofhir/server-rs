@@ -275,6 +275,7 @@ mod tests {
             .unwrap();
         let bus = EventBroadcaster::new_shared();
         let mut events = bus.subscribe();
+        let mut commits = bus.subscribe_commits(1);
         let storage: DynStorage =
             Arc::new(EventedStorage::new(PostgresStorage::from_pool(pool), bus));
         let mut bodies = vec![
@@ -296,6 +297,7 @@ mod tests {
                 ResourceEventType::Created
             );
         }
+        assert_eq!(commits.try_recv().unwrap().len(), 2);
         assert_ne!(bodies[0]["id"], bodies[1]["id"]);
         let old = bodies[0].clone();
         bodies[0]["active"] = false.into();
@@ -307,6 +309,7 @@ mod tests {
             let replies = dispatch(&storage, WriteMode::Update, &mixed).await;
             assert!(replies.iter().all(|r| matches!(r, Reply::Single)));
             assert!(events.try_recv().is_err());
+            assert!(commits.try_recv().is_err());
             let current = storage
                 .read("Patient", old["id"].as_str().unwrap())
                 .await
@@ -342,7 +345,34 @@ mod tests {
                     assert_eq!(previous["active"], false);
                 }
             }
+            assert_eq!(commits.try_recv().unwrap().len(), 2);
             assert!(events.try_recv().is_err());
         }
+
+        // Hold both consumers idle until after a transaction larger than the ring.
+        let mut tx = storage.begin_transaction().await.unwrap();
+        let patients: Vec<_> = (0..4096)
+            .map(|i| json!({"resourceType":"Patient","id":format!("bulk-{i}")}))
+            .collect();
+        let rows = tx.create_batch("Patient", patients).await.unwrap();
+        assert_eq!(rows.len(), 4096);
+        assert!(commits.try_recv().is_err());
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let batch = commits.try_recv().unwrap();
+        assert_eq!(batch.len(), rows.len());
+        let expected: HashSet<_> = rows.into_iter().map(|row| row.id).collect();
+        assert_eq!(expected.len(), 4096);
+        assert_eq!(
+            batch
+                .into_iter()
+                .map(|event| event.resource_id)
+                .collect::<HashSet<_>>(),
+            expected
+        );
+        assert!(commits.try_recv().is_err());
     }
 }

@@ -177,7 +177,7 @@ impl RedisEventSync {
                                     .await;
                             }
                             // Forward to local broadcaster
-                            self.broadcaster.send_resource(resource_event);
+                            self.broadcaster.publish_resource(resource_event).await;
                         }
                         Err(e) => {
                             warn!(

@@ -1930,6 +1930,30 @@ async fn build_app_with_runtime(
     subscription_state.delivery_shutdown = Some(delivery_shutdown);
 
     // RedisPublishHook + RedisEventSync: multi-instance event synchronization
+    // Attach before Redis can forward events. Cache subscribers remain on
+    // broadcast, with their own invalidation policy when they fall behind.
+    let hook_registry = Arc::new(hook_registry);
+    let registry = hook_registry.clone();
+    let mut commits = event_broadcaster.subscribe_commits(32);
+    let stop = background.cancellation.clone();
+    background.spawn_tracked(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled(), if !commits.is_closed() => commits.close(),
+                next = commits.recv() => {
+                    let Some(events) = next else { break };
+                    for event in events {
+                        registry.dispatch(&octofhir_core::events::SystemEvent::Resource(event)).await;
+                    }
+                }
+            }
+        }
+        if let Err(error) = registry.on_shutdown().await {
+            tracing::warn!(%error, "Error during hook shutdown");
+        }
+    });
+
     // When Redis is enabled:
     // - RedisPublishHook publishes local events to Redis for other instances
     // - RedisEventSync subscribes to Redis and forwards events to local broadcaster
@@ -1969,15 +1993,6 @@ async fn build_app_with_runtime(
             }
         }
     }
-
-    // Start the event dispatcher - subscribes to broadcaster and dispatches to hooks
-    let hook_registry = Arc::new(hook_registry);
-    let dispatcher = octofhir_core::events::HookDispatcher::new(hook_registry.clone());
-    background.spawn(dispatcher.run(event_broadcaster.subscribe()));
-    tracing::info!(
-        "Unified event system: {} hooks registered, dispatcher started",
-        hook_registry.hook_count().await
-    );
 
     // Create basic auth storage (unified Client and App authentication)
     let basic_auth_storage = Arc::new(ArcBasicAuthStorage::new(db_pool.clone()));

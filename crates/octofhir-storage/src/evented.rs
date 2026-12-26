@@ -108,7 +108,8 @@ impl<S: FhirStorage> FhirStorage for EventedStorage<S> {
         )
         .await?;
         self.broadcaster
-            .send_resource(snapshot_event(ResourceEventType::Created, &result, None));
+            .publish_resource(snapshot_event(ResourceEventType::Created, &result, None))
+            .await;
         Ok(result)
     }
 
@@ -120,11 +121,13 @@ impl<S: FhirStorage> FhirStorage for EventedStorage<S> {
         )
         .await?;
         if self.broadcaster.subscriber_count() > 0 {
-            self.broadcaster.send_resource(raw_snapshot_event(
-                ResourceEventType::Created,
-                &result,
-                None,
-            )?);
+            self.broadcaster
+                .publish_resource(raw_snapshot_event(
+                    ResourceEventType::Created,
+                    &result,
+                    None,
+                )?)
+                .await;
         }
         Ok(result)
     }
@@ -225,11 +228,13 @@ impl<S: FhirStorage> FhirStorage for EventedStorage<S> {
             self.inner.update_with_snapshot(resource, if_match),
         )
         .await?;
-        self.broadcaster.send_resource(snapshot_event(
-            ResourceEventType::Updated,
-            &updated.stored,
-            Some(&updated.previous),
-        ));
+        self.broadcaster
+            .publish_resource(snapshot_event(
+                ResourceEventType::Updated,
+                &updated.stored,
+                Some(&updated.previous),
+            ))
+            .await;
         Ok(updated.stored)
     }
 
@@ -243,11 +248,13 @@ impl<S: FhirStorage> FhirStorage for EventedStorage<S> {
             .update_raw_with_snapshot(resource, if_match)
             .await?;
         if self.broadcaster.subscriber_count() > 0 {
-            self.broadcaster.send_resource(raw_snapshot_event(
-                ResourceEventType::Updated,
-                &updated.stored,
-                Some(&updated.previous),
-            )?);
+            self.broadcaster
+                .publish_resource(raw_snapshot_event(
+                    ResourceEventType::Updated,
+                    &updated.stored,
+                    Some(&updated.previous),
+                )?)
+                .await;
         }
         Ok(updated.stored)
     }
@@ -263,7 +270,7 @@ impl<S: FhirStorage> FhirStorage for EventedStorage<S> {
             let mut event =
                 ResourceEvent::deleted(resource_type, id).with_previous(previous.resource);
             event.timestamp = previous.last_updated;
-            self.broadcaster.send_resource(event);
+            self.broadcaster.publish_resource(event).await;
         }
         Ok(())
     }
@@ -504,14 +511,17 @@ impl Transaction for EventedTransaction {
             pending_events,
         } = *self;
 
-        // First commit the transaction
+        // No await between successful COMMIT and handing the batch to hooks.
+        let slot = if pending_events.is_empty() {
+            None
+        } else {
+            broadcaster.reserve_commit().await
+        };
         timed("tx_commit", "*", inner.commit()).await?;
 
         // Then emit all pending events (only on successful commit)
         let event_count = pending_events.len();
-        for event in pending_events {
-            broadcaster.send_resource(event);
-        }
+        broadcaster.publish_commit(pending_events, slot);
         trace!(count = event_count, "Emitted pending transaction events");
 
         Ok(())

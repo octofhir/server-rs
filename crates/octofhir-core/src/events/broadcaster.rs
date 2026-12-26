@@ -4,8 +4,8 @@
 //! publish and subscribe to events. It uses tokio's broadcast channel for
 //! efficient multi-producer, multi-consumer messaging.
 
-use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{broadcast, mpsc};
 
 use super::types::{AuthEvent, ResourceEvent, SystemEvent};
 
@@ -35,6 +35,7 @@ const DEFAULT_BUFFER_SIZE: usize = 1024;
 #[derive(Clone)]
 pub struct EventBroadcaster {
     sender: broadcast::Sender<SystemEvent>,
+    commits: Arc<OnceLock<mpsc::Sender<Vec<ResourceEvent>>>>,
 }
 
 impl EventBroadcaster {
@@ -46,12 +47,49 @@ impl EventBroadcaster {
     /// Create a new broadcaster with custom buffer size.
     pub fn with_capacity(capacity: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity);
-        Self { sender }
+        Self {
+            sender,
+            commits: Arc::default(),
+        }
     }
 
     /// Create a new broadcaster wrapped in an Arc for sharing.
     pub fn new_shared() -> Arc<Self> {
         Arc::new(Self::new())
+    }
+
+    /// Attach the server's single consumer after bootstrap. Queue whole commits
+    /// so a transaction larger than the broadcast ring cannot evict itself.
+    pub fn subscribe_commits(&self, capacity: usize) -> mpsc::Receiver<Vec<ResourceEvent>> {
+        let (tx, rx) = mpsc::channel(capacity);
+        self.commits
+            .set(tx)
+            .expect("commit dispatcher already attached");
+        rx
+    }
+
+    /// Reserve before committing so cancellation while waiting still rolls back.
+    /// The consumer only schedules hooks and never waits for a pool connection.
+    pub async fn reserve_commit(&self) -> Option<mpsc::Permit<'_, Vec<ResourceEvent>>> {
+        let sender = self.commits.get()?;
+        match sender.reserve().await {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                tracing::error!("Resource hook dispatcher stopped");
+                None
+            }
+        }
+    }
+
+    /// Publish an independently committed write or an incoming Redis event.
+    pub async fn publish_resource(&self, event: ResourceEvent) {
+        let slot = self.reserve_commit().await;
+        if self.sender.receiver_count() != 0 {
+            self.send_resource(event.clone());
+        }
+        if let Some(slot) = slot {
+            slot.send(vec![event]);
+        }
     }
 
     /// Send a system event to all subscribers.
@@ -105,6 +143,22 @@ impl EventBroadcaster {
         self.send_resource(ResourceEvent::deleted(resource_type, resource_id))
     }
 
+    /// Fan out a committed group to ordinary subscribers and the reserved hook slot.
+    pub fn publish_commit(
+        &self,
+        events: Vec<ResourceEvent>,
+        slot: Option<mpsc::Permit<'_, Vec<ResourceEvent>>>,
+    ) {
+        if self.sender.receiver_count() != 0 {
+            for event in &events {
+                self.send_resource(event.clone());
+            }
+        }
+        if let Some(slot) = slot {
+            slot.send(events);
+        }
+    }
+
     /// Subscribe to events.
     ///
     /// Returns a receiver that will receive all events broadcast after subscription.
@@ -116,11 +170,12 @@ impl EventBroadcaster {
     /// Get the number of active subscribers.
     pub fn subscriber_count(&self) -> usize {
         self.sender.receiver_count()
+            + usize::from(self.commits.get().is_some_and(|tx| !tx.is_closed()))
     }
 
     /// Check if there are any active subscribers.
     pub fn has_subscribers(&self) -> bool {
-        self.sender.receiver_count() > 0
+        self.subscriber_count() > 0
     }
 }
 
@@ -221,5 +276,23 @@ mod tests {
 
         let _receiver = broadcaster.subscribe();
         assert_eq!(broadcaster2.subscriber_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn full_commit_queue_waits_and_cancelled_reservations_publish_nothing() {
+        let bus = EventBroadcaster::new();
+        let mut rx = bus.subscribe_commits(1);
+        assert!(bus.has_subscribers());
+        let slot = bus.reserve_commit().await.unwrap();
+        let event = ResourceEvent::created("Patient", "second", serde_json::json!({}));
+        let mut pending = Box::pin(bus.publish_resource(event));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(rx.try_recv().is_err());
+        drop(slot);
+        pending.await;
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].resource_id, "second");
+        assert!(rx.try_recv().is_err());
     }
 }
