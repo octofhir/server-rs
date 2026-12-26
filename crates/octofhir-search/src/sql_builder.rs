@@ -2003,84 +2003,56 @@ pub fn typed_extract_fn_name(resource_type: &str, code: &str) -> String {
     name
 }
 
-/// Build a per-param TYPE-AWARE flat text-extraction SQL function for an "indexed"
-/// STRING search parameter. Returns `(fn_name, create_or_replace_ddl, arr_expr_prefix)`
-/// or `None` when there are no extraction paths.
-///
-/// The function returns `text[]` (all leaf string values across the annotated
-/// paths), is `IMMUTABLE PARALLEL SAFE STRICT`, and is used identically in both the
-/// functional GIN index and the query predicate so the planner matches. Array
-/// segments are unwrapped with `jsonb_array_elements(fhir_arr(...))`; scalar
-/// non-leaf segments traverse with `->`; leaves emit text via `#>> '{}'` (unwrapped
-/// array element) or `->>'leaf'` (scalar parent).
+/// Generate the same immutable text[] extractor for the GIN expression and
+/// its predicate. Walk only the annotated array levels. Independent loops
+/// preserve path order without building a UNION ALL plan for every index key.
 pub fn build_typed_extract_fn(
     resource_type: &str,
     code: &str,
     annotated_paths: &[AnnotatedPath],
 ) -> Option<(String, String, String)> {
-    if annotated_paths.is_empty() || annotated_paths.iter().all(|p| p.is_empty()) {
-        return None;
-    }
-
     let fn_name = typed_extract_fn_name(resource_type, code);
-
-    let mut branches: Vec<String> = Vec::new();
-    for path in annotated_paths {
-        if path.is_empty() {
-            continue;
+    let mut body = String::new();
+    let mut max_depth = 0;
+    for path in annotated_paths.iter().filter(|path| !path.is_empty()) {
+        let mut value = "resource".to_owned();
+        let mut depth = 0;
+        for (key, array) in path {
+            // Only ordinary field names belong in generated function bodies.
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return None;
+            }
+            value.push_str(&format!("->'{key}'"));
+            if *array {
+                body.push_str(&format!(
+                    "  a{depth} := public.fhir_arr({value});\n  FOR i{depth} IN 0..jsonb_array_length(a{depth}) - 1 LOOP\n"
+                ));
+                value = format!("a{depth}->i{depth}");
+                depth += 1;
+            }
         }
-        branches.push(build_extract_branch(path));
+        max_depth = max_depth.max(depth);
+        body.push_str(&format!(
+            "  leaf := {value} #>> '{{}}';\n  IF leaf IS NOT NULL THEN vals := array_append(vals, leaf); END IF;\n"
+        ));
+        for _ in 0..depth {
+            body.push_str("  END LOOP;\n");
+        }
     }
-    if branches.is_empty() {
+    if body.is_empty() {
         return None;
     }
-
-    let body = branches.join("\n    UNION ALL\n    ");
+    let arrays: String = (0..max_depth).map(|i| format!("  a{i} jsonb;\n")).collect();
     let ddl = format!(
         "CREATE OR REPLACE FUNCTION {fn_name}(resource jsonb)\n\
-         RETURNS text[] LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT AS $$\n  \
-         SELECT nullif(array_agg(leaf), '{{}}') FROM (\n    {body}\n  ) t(leaf) WHERE leaf IS NOT NULL\n$$;"
+         RETURNS text[] LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE STRICT AS $$\n\
+         DECLARE\n  vals text[];\n  leaf text;\n{arrays}BEGIN\n{body}  RETURN vals;\nEND;\n$$;"
     );
-
     Some((fn_name.clone(), ddl, fn_name))
-}
-
-/// Codegen one `SELECT ... [FROM ...]` branch for a single annotated extraction path.
-fn build_extract_branch(path: &AnnotatedPath) -> String {
-    let mut current_expr = "resource".to_string();
-    let mut froms: Vec<String> = Vec::new();
-    let mut alias_idx = 0usize;
-    let last = path.len() - 1;
-
-    let mut leaf_expr = String::new();
-    for (i, (seg, is_array)) in path.iter().enumerate() {
-        let is_leaf = i == last;
-        if *is_array {
-            // Unwrap this array level to a row source.
-            let alias = format!("e{alias_idx}");
-            froms.push(format!(
-                "jsonb_array_elements(public.fhir_arr({current_expr}->'{seg}')) AS {alias}(value)"
-            ));
-            current_expr = format!("{alias}.value");
-            alias_idx += 1;
-            if is_leaf {
-                // Leaf already unwrapped to a row value; render it as text.
-                leaf_expr = format!("{current_expr} #>> '{{}}'");
-            }
-        } else if is_leaf {
-            // Scalar leaf: read text directly off the parent jsonb.
-            leaf_expr = format!("{current_expr}->>'{seg}'");
-        } else {
-            // Scalar non-leaf: keep traversing as jsonb.
-            current_expr = format!("{current_expr}->'{seg}'");
-        }
-    }
-
-    if froms.is_empty() {
-        format!("SELECT {leaf_expr}")
-    } else {
-        format!("SELECT {leaf_expr} FROM {}", froms.join(", "))
-    }
 }
 
 /// Type name carried by an `ofType(...)` / `as` argument (`Identifier` or `TypeInfo`).
@@ -2920,85 +2892,34 @@ mod tests {
         assert_eq!(prefix, "fhir_s_patient_gender");
         let n = norm_ws(&ddl);
         assert!(n.contains("CREATE OR REPLACE FUNCTION fhir_s_patient_gender(resource jsonb)"));
-        assert!(n.contains("RETURNS text[] LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT"));
-        assert!(n.contains("SELECT nullif(array_agg(leaf), '{}') FROM ("));
-        assert!(n.contains("SELECT resource->>'gender'"));
-        assert!(n.contains(") t(leaf) WHERE leaf IS NOT NULL"));
-        assert!(!n.contains("UNION ALL"));
+        assert!(n.contains("RETURNS text[] LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE STRICT"));
+        assert!(n.contains("leaf := resource->'gender' #>> '{}';"));
+        assert!(!n.contains("LOOP"));
     }
 
     #[test]
-    fn test_build_typed_extract_fn_single_array() {
-        // alias is an array of strings: Organization.alias
-        let paths = vec![ap(&[("alias", true)])];
-        let (_, ddl, _) = build_typed_extract_fn("Organization", "alias", &paths).unwrap();
-        let n = norm_ws(&ddl);
-        assert!(n.contains(
-            "SELECT e0.value #>> '{}' FROM jsonb_array_elements(public.fhir_arr(resource->'alias')) AS e0(value)"
-        ));
-    }
-
-    #[test]
-    fn test_build_typed_extract_fn_nested_array() {
-        // Patient.name.given : name is array, given is array
-        let paths = vec![ap(&[("name", true), ("given", true)])];
-        let (_, ddl, _) = build_typed_extract_fn("Patient", "given", &paths).unwrap();
-        let n = norm_ws(&ddl);
-        assert!(n.contains(
-            "SELECT e1.value #>> '{}' FROM jsonb_array_elements(public.fhir_arr(resource->'name')) AS e0(value), jsonb_array_elements(public.fhir_arr(e0.value->'given')) AS e1(value)"
-        ));
-    }
-
-    #[test]
-    fn test_build_typed_extract_fn_multi_path_golden_organization_name() {
-        // Organization.name: scalar name + array alias
-        let paths = vec![ap(&[("name", false)]), ap(&[("alias", true)])];
-        let (fn_name, ddl, _) = build_typed_extract_fn("Organization", "name", &paths).unwrap();
-        assert_eq!(fn_name, "fhir_s_organization_name");
-        let n = norm_ws(&ddl);
-        let expected = norm_ws(
-            "CREATE OR REPLACE FUNCTION fhir_s_organization_name(resource jsonb)
-            RETURNS text[] LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT AS $$
-              SELECT nullif(array_agg(leaf), '{}') FROM (
-                SELECT resource->>'name'
-                UNION ALL
-                SELECT e0.value #>> '{}' FROM jsonb_array_elements(public.fhir_arr(resource->'alias')) AS e0(value)
-              ) t(leaf) WHERE leaf IS NOT NULL
-            $$;",
-        );
-        assert_eq!(n, expected, "\n  got: {n}\n want: {expected}");
-    }
-
-    #[test]
-    fn test_build_typed_extract_fn_golden_patient_name() {
-        // Patient.name (HumanName): name is array; family/text scalar leaves,
-        // given/prefix/suffix array leaves.
+    fn typed_extractor_reuses_array_slots_and_preserves_branch_order() {
         let paths = vec![
             ap(&[("name", true), ("family", false)]),
             ap(&[("name", true), ("given", true)]),
-            ap(&[("name", true), ("prefix", true)]),
-            ap(&[("name", true), ("suffix", true)]),
-            ap(&[("name", true), ("text", false)]),
+            ap(&[("alias", true)]),
         ];
-        let (fn_name, ddl, _) = build_typed_extract_fn("Patient", "name", &paths).unwrap();
-        assert_eq!(fn_name, "fhir_s_patient_name");
+        let (_, ddl, _) = build_typed_extract_fn("Patient", "name", &paths).unwrap();
         let n = norm_ws(&ddl);
-        let expected = norm_ws(
-            "CREATE OR REPLACE FUNCTION fhir_s_patient_name(resource jsonb)
-            RETURNS text[] LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT AS $$
-              SELECT nullif(array_agg(leaf), '{}') FROM (
-                SELECT e0.value->>'family' FROM jsonb_array_elements(public.fhir_arr(resource->'name')) AS e0(value)
-                UNION ALL
-                SELECT e1.value #>> '{}' FROM jsonb_array_elements(public.fhir_arr(resource->'name')) AS e0(value), jsonb_array_elements(public.fhir_arr(e0.value->'given')) AS e1(value)
-                UNION ALL
-                SELECT e1.value #>> '{}' FROM jsonb_array_elements(public.fhir_arr(resource->'name')) AS e0(value), jsonb_array_elements(public.fhir_arr(e0.value->'prefix')) AS e1(value)
-                UNION ALL
-                SELECT e1.value #>> '{}' FROM jsonb_array_elements(public.fhir_arr(resource->'name')) AS e0(value), jsonb_array_elements(public.fhir_arr(e0.value->'suffix')) AS e1(value)
-                UNION ALL
-                SELECT e0.value->>'text' FROM jsonb_array_elements(public.fhir_arr(resource->'name')) AS e0(value)
-              ) t(leaf) WHERE leaf IS NOT NULL
-            $$;",
-        );
-        assert_eq!(n, expected, "\n  got: {n}\n want: {expected}");
+        assert_eq!(n.matches("a0 jsonb;").count(), 1);
+        assert_eq!(n.matches("a1 jsonb;").count(), 1);
+        assert_eq!(n.matches("END LOOP;").count(), 4);
+        let family = n.find("leaf := a0->i0->'family' #>> '{}';").unwrap();
+        let given = n.find("a1 := public.fhir_arr(a0->i0->'given');").unwrap();
+        let alias = n.find("a0 := public.fhir_arr(resource->'alias');").unwrap();
+        assert!(family < given && given < alias);
+        assert!(n.contains("leaf := a1->i1 #>> '{}';"));
+    }
+
+    #[test]
+    fn typed_extractor_rejects_non_field_segments() {
+        for key in ["", "a'b", "$$", "a.b"] {
+            assert!(build_typed_extract_fn("Patient", "name", &[ap(&[(key, true)])]).is_none());
+        }
     }
 }

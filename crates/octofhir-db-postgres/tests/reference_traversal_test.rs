@@ -3188,3 +3188,41 @@ async fn system_history_skips_types_without_tables() {
     assert!(none.is_empty());
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn typed_string_index_preserves_nested_values_and_nulls() {
+    let (_container, pool, _) = setup().await;
+    let paths = vec![
+        vec![("name".into(), true), ("family".into(), false)],
+        vec![("name".into(), true), ("given".into(), true)],
+        vec![("alias".into(), true)],
+        vec![("extra".into(), false), ("text".into(), false)],
+    ];
+    let (_, ddl, _) = octofhir_search::build_typed_extract_fn("Patient", "test", &paths).unwrap();
+    raw_sql(AssertSqlSafe(ddl)).execute(&pool).await.unwrap();
+    for (resource, expected) in [
+        (json!({}), None),
+        (json!({"name":[null,{},{"given":[null]}],"alias":[]}), None),
+        (
+            json!({"name":{"family":"Lee","given":"Kai"},"alias":"K"}),
+            Some(vec!["Lee", "Kai", "K"]),
+        ),
+        (
+            json!({"name":[{"family":"A","given":["X","X"]},{"family":"B","given":["Y",null]}],"alias":["", "Z"],"extra":{"text":"T"}}),
+            Some(vec!["A", "B", "X", "X", "Y", "", "Z", "T"]),
+        ),
+    ] {
+        let actual: Option<Vec<String>> = query_scalar("SELECT fhir_s_patient_test($1::jsonb)")
+            .bind(&resource)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            actual
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect::<Vec<_>>()),
+            expected,
+            "{resource}"
+        );
+    }
+}
