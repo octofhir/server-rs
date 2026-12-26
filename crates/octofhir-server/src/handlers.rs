@@ -5362,7 +5362,8 @@ pub(crate) async fn execute_worker_write_chunk(
         }
     }
     let mut writes = crate::write::PreparedTransactionWrites::prepare(state, contexts).await?;
-    let bundle = json!({"resourceType":"Bundle", "type":"transaction", "entry":entries});
+    let mut bundle = json!({"resourceType":"Bundle", "type":"transaction"});
+    bundle["entry"] = Value::Array(entries);
     let (_, Json(result)) = step
         .scope(process_transaction(
             state,
@@ -5392,7 +5393,8 @@ pub(crate) async fn execute_trusted_write_chunk(
     }
     let mut writes =
         crate::write::PreparedTransactionWrites::prepare(state, HashMap::new()).await?;
-    let bundle = json!({"resourceType":"Bundle", "type":"transaction", "entry":entries});
+    let mut bundle = json!({"resourceType":"Bundle", "type":"transaction"});
+    bundle["entry"] = Value::Array(entries);
     let (_, Json(result)) = step
         .scope(process_transaction(
             state,

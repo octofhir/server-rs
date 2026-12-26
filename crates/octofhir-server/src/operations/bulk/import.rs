@@ -25,7 +25,6 @@ use crate::operations::handler::OperationLevel;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::{StreamExt, stream};
 use octofhir_fhir_model::provider::ModelProvider;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -319,22 +318,23 @@ impl OperationHandler for ImportOperation {
     }
 }
 
-/// A parsed import line, ready for the shared native write protocol.
-struct PreparedImportResource {
-    line_number: usize,
-    resource: Value,
+/// Retain line numbers for rollback diagnostics without keeping a second
+/// copy of each parsed resource alive through the database transaction.
+#[derive(Default)]
+struct PreparedBatch {
+    entries: Vec<Value>,
+    line_numbers: Vec<usize>,
+    errors: Vec<Value>,
 }
 
-/// Parse + validate one NDJSON line. No database access — writes happen in
-/// the shared transaction protocol so a chunk has one atomic commit.
-async fn prepare_import_line(
+fn prepare_import_line(
     job_id: Uuid,
-    resource_type: String,
-    source_url: String,
+    resource_type: &str,
+    source_url: &str,
     line_number: usize,
-    line: String,
-) -> Result<PreparedImportResource, Value> {
-    let resource: Value = match serde_json::from_str(&line) {
+    line: &str,
+) -> Result<Value, Value> {
+    let resource: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
@@ -352,7 +352,7 @@ async fn prepare_import_line(
     };
 
     let actual_type = resource.get("resourceType").and_then(|v| v.as_str());
-    if actual_type != Some(resource_type.as_str()) {
+    if actual_type != Some(resource_type) {
         return Err(json!({
             "source": source_url,
             "line": line_number,
@@ -373,10 +373,37 @@ async fn prepare_import_line(
             json!({"source":source_url, "line":line_number, "error":"Invalid resource id"}),
         );
     }
-    Ok(PreparedImportResource {
-        line_number,
-        resource,
-    })
+    let (method, url) = match resource["id"].as_str() {
+        Some(id) => ("PUT", format!("{resource_type}/{id}")),
+        None => ("POST", resource_type.to_owned()),
+    };
+    let mut entry = json!({"resource": null, "request": {"method": method}});
+    entry["request"]["url"] = Value::String(url);
+    entry["resource"] = resource;
+    Ok(entry)
+}
+
+fn prepare_lines(
+    job_id: Uuid,
+    resource_type: &str,
+    url: &str,
+    lines: Vec<(usize, String)>,
+) -> PreparedBatch {
+    let mut batch = PreparedBatch {
+        entries: Vec::with_capacity(lines.len()),
+        line_numbers: Vec::with_capacity(lines.len()),
+        errors: Vec::new(),
+    };
+    for (number, line) in lines {
+        match prepare_import_line(job_id, resource_type, url, number, &line) {
+            Ok(entry) => {
+                batch.entries.push(entry);
+                batch.line_numbers.push(number);
+            }
+            Err(error) => batch.errors.push(error),
+        }
+    }
+    batch
 }
 
 #[derive(Clone, Copy)]
@@ -386,8 +413,59 @@ struct ImportSource<'a> {
     url: &'a str,
 }
 
+// Only parallelize CPU work. Jobs, checkpoint keys and database transactions
+// retain their original boundaries, even when an individual line is invalid.
+async fn prepare_batch(
+    job_id: Uuid,
+    source: ImportSource<'_>,
+    lines: Vec<(usize, String)>,
+    parallelism: usize,
+) -> Result<PreparedBatch, String> {
+    let total = lines.len();
+    let bytes: usize = lines.iter().map(|(_, line)| line.len()).sum();
+    const TASK_BYTES: usize = 256 * 1024;
+    if bytes < TASK_BYTES && total < 256 {
+        return Ok(prepare_lines(
+            job_id,
+            source.resource_type,
+            source.url,
+            lines,
+        ));
+    }
+
+    // Cap blocking pool use per job and avoid spawning one task per resource.
+    let workers = parallelism
+        .clamp(1, 4)
+        .min(bytes.div_ceil(TASK_BYTES).max(total.div_ceil(256)))
+        .min(total);
+    let width = total.div_ceil(workers);
+    let mut tasks = Vec::with_capacity(workers);
+    let mut lines = lines.into_iter();
+    for _ in (0..total).step_by(width) {
+        let part = lines.by_ref().take(width).collect();
+        let resource_type = source.resource_type.to_owned();
+        let url = source.url.to_owned();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            prepare_lines(job_id, &resource_type, &url, part)
+        }));
+    }
+    // Await in source order. A worker failure aborts the entire chunk.
+    let mut batch = PreparedBatch {
+        entries: Vec::with_capacity(total),
+        line_numbers: Vec::with_capacity(total),
+        errors: Vec::new(),
+    };
+    for task in tasks {
+        let mut part = task.await.map_err(|_| "Import preparation worker failed")?;
+        batch.entries.append(&mut part.entries);
+        batch.line_numbers.append(&mut part.line_numbers);
+        batch.errors.append(&mut part.errors);
+    }
+    Ok(batch)
+}
+
 async fn process_import_batch(
-    state: AppState,
+    state: &AppState,
     job_id: Uuid,
     source: ImportSource<'_>,
     lines: Vec<(usize, String)>,
@@ -405,7 +483,7 @@ async fn process_import_batch(
         &json!({"source":source_url, "type":resource_type, "lines":lines, "skip_validation":skip_validation}),
     ).map_err(|error| error.to_string())?;
     step.count_only = true;
-    crate::operations::OperationContext::for_job(&state, job_id)
+    crate::operations::OperationContext::for_job(state, job_id)
         .await
         .map_err(|error| error.to_string())?;
     if let Some(record) = state
@@ -426,30 +504,14 @@ async fn process_import_batch(
             errors,
         ));
     }
-    let concurrency = lines.len().min(parallelism).max(1);
+    let PreparedBatch {
+        entries,
+        line_numbers,
+        mut errors,
+    } = prepare_batch(job_id, source, lines, parallelism).await?;
     let mut created = 0usize;
-    let mut errors = Vec::new();
 
-    // Phase 1 — parse + validate in parallel (no DB writes).
-    let mut prepared: Vec<PreparedImportResource> = Vec::with_capacity(lines.len());
-    let mut outcomes =
-        stream::iter(lines.into_iter().map(|(line_number, line)| {
-            let resource_type = resource_type.to_string();
-            let source_url = source_url.to_string();
-            async move {
-                prepare_import_line(job_id, resource_type, source_url, line_number, line).await
-            }
-        }))
-        .buffer_unordered(concurrency);
-
-    while let Some(outcome) = outcomes.next().await {
-        match outcome {
-            Ok(p) => prepared.push(p),
-            Err(error) => errors.push(error),
-        }
-    }
-
-    if prepared.is_empty() {
+    if entries.is_empty() {
         step.metadata = json!({"errors": errors});
         state
             .async_job_manager
@@ -463,22 +525,9 @@ async fn process_import_batch(
         return Ok((created, errors));
     }
 
-    prepared.sort_by_key(|resource| resource.line_number);
-    let entries = prepared.iter().map(|resource| {
-        let id = resource.resource["id"].as_str();
-        json!({"resource": resource.resource, "request": {
-            "method": if id.is_some() {"PUT"} else {"POST"},
-            "url": id.map_or_else(|| resource_type.to_owned(), |id| format!("{resource_type}/{id}"))
-        }})
-    }).collect();
     step.metadata = json!({"errors": errors});
-    match crate::handlers::execute_worker_write_chunk(
-        &state,
-        entries,
-        skip_validation,
-        step.clone(),
-    )
-    .await
+    match crate::handlers::execute_worker_write_chunk(state, entries, skip_validation, step.clone())
+        .await
     {
         Ok(result) => {
             created = if let Some(entries) = result["entry"].as_array() {
@@ -493,9 +542,9 @@ async fn process_import_batch(
         Err(error) => {
             // A failed native chunk has rolled back as a group. Report every
             // affected line; never fall back to weaker individual upserts.
-            for resource in &prepared {
-                errors.push(json!({"source":source_url, "line":resource.line_number,
-                    "error":error.to_operation_outcome()}));
+            let outcome = error.to_operation_outcome();
+            for line in line_numbers {
+                errors.push(json!({"source":source_url, "line":line, "error":outcome}));
             }
             step.metadata = json!({"errors": errors});
             state
@@ -616,6 +665,9 @@ pub(super) fn source_client(
         .map_err(|_| "Cannot construct import HTTP client".into())
 }
 
+// Amortize Tokio filesystem calls for small HTTP frames and short NDJSON rows.
+const SPOOL_BUFFER: usize = 128 * 1024;
+
 /// Download and attest the entire source before any chunk is committed. An
 /// unnamed temporary file drops on cancellation; memory is bounded by one HTTP
 /// chunk and later one native transaction batch. A changed suffix or truncated
@@ -653,7 +705,8 @@ pub(super) async fn download_source(
         return Err("Import source exceeds the configured byte limit".into());
     }
     let file = tempfile::tempfile().map_err(|_| "Cannot create import source spool")?;
-    let mut file = tokio::fs::File::from_std(file);
+    let mut file =
+        tokio::io::BufWriter::with_capacity(SPOOL_BUFFER, tokio::fs::File::from_std(file));
     let mut length = 0u64;
     let mut digest = Sha256::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
@@ -677,6 +730,7 @@ pub(super) async fn download_source(
     file.flush()
         .await
         .map_err(|_| "Cannot flush import source spool")?;
+    let mut file = file.into_inner();
     file.rewind()
         .await
         .map_err(|_| "Cannot rewind import source spool")?;
@@ -696,7 +750,7 @@ pub(super) async fn read_source_line<R: tokio::io::AsyncBufRead + Unpin>(
         if bytes.is_empty() {
             return Ok((!line.is_empty()).then_some(line));
         }
-        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        let newline = memchr::memchr(b'\n', bytes);
         let count = newline.map_or(bytes.len(), |index| index + 1);
         if count > maximum.saturating_sub(line.len()) {
             return Err("NDJSON line exceeds the configured byte limit".into());
@@ -774,7 +828,7 @@ pub async fn execute_bulk_import(
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        let mut reader = tokio::io::BufReader::new(file);
+        let mut reader = tokio::io::BufReader::with_capacity(SPOOL_BUFFER, file);
         let mut line_number = 0usize;
         let mut pending = Vec::with_capacity(batch_size);
         let mut pending_bytes = 0usize;
@@ -793,14 +847,14 @@ pub async fn execute_bulk_import(
                     || line.len() > config.max_batch_bytes.saturating_sub(pending_bytes))
             {
                 let (created, errors) = process_import_batch(
-                    state.clone(),
+                    &state,
                     job_id,
                     ImportSource {
                         index: idx,
                         resource_type: &input.resource_type,
                         url: &input.url,
                     },
-                    std::mem::take(&mut pending),
+                    std::mem::replace(&mut pending, Vec::with_capacity(batch_size)),
                     parallelism,
                     skip_validation,
                 )
@@ -814,7 +868,7 @@ pub async fn execute_bulk_import(
         }
         if !pending.is_empty() {
             let (created, errors) = process_import_batch(
-                state.clone(),
+                &state,
                 job_id,
                 ImportSource {
                     index: idx,
@@ -851,6 +905,72 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
     };
+
+    #[tokio::test]
+    async fn import_preparation_preserves_order_verbs_and_rollback_line_numbers() {
+        let source = ImportSource {
+            index: 0,
+            resource_type: "Patient",
+            url: "https://example.org/patients.ndjson",
+        };
+        let lines: Vec<_> = (1..=521)
+            .map(|number| {
+                let text = match number {
+                    1 => r#"{"resourceType":"Patient","active":true}"#.to_owned(),
+                    2 => "{".to_owned(),
+                    174 => r#"{"resourceType":"Observation"}"#.to_owned(),
+                    350 => r#"{"resourceType":"Patient","id":"../bad"}"#.to_owned(),
+                    521 => r#"{"resourceType":"Patient","id":null}"#.to_owned(),
+                    _ => json!({"resourceType":"Patient","id":number.to_string()}).to_string(),
+                };
+                // Gaps stand for blank lines skipped before batching.
+                (number * 2, text)
+            })
+            .collect();
+        let job = Uuid::new_v4();
+        let serial = prepare_lines(job, source.resource_type, source.url, lines.clone());
+        let batch = prepare_batch(job, source, lines, 3).await.unwrap();
+        assert_eq!(batch.entries, serial.entries);
+        assert_eq!(batch.line_numbers, serial.line_numbers);
+        assert_eq!(batch.errors, serial.errors);
+        assert_eq!(batch.entries.len(), 517);
+        assert_eq!(
+            batch.entries[0],
+            json!({
+                "resource":{"resourceType":"Patient","active":true},
+                "request":{"method":"POST","url":"Patient"}
+            })
+        );
+        for (entry, line) in batch.entries.iter().zip(&batch.line_numbers).skip(1) {
+            let id = (line / 2).to_string();
+            assert_eq!(entry["request"]["method"], "PUT");
+            assert_eq!(entry["request"]["url"], format!("Patient/{id}"));
+            assert_eq!(entry["resource"]["id"], id);
+        }
+        let error_lines: Vec<_> = batch
+            .errors
+            .iter()
+            .map(|error| {
+                assert_eq!(error["source"], source.url);
+                error["line"].as_u64().unwrap()
+            })
+            .collect();
+        assert_eq!(error_lines, [4, 348, 700, 1042]);
+    }
+
+    #[tokio::test]
+    async fn import_line_limit_includes_newline_across_buffer_boundaries() {
+        let mut reader = tokio::io::BufReader::with_capacity(3, &b"abc\r\n1234\nend"[..]);
+        for expected in [&b"abc\r\n"[..], b"1234\n", b"end"] {
+            assert_eq!(
+                read_source_line(&mut reader, 5).await.unwrap().unwrap(),
+                expected
+            );
+        }
+        assert!(read_source_line(&mut reader, 5).await.unwrap().is_none());
+        let mut oversized = tokio::io::BufReader::with_capacity(3, &b"12345\n"[..]);
+        assert!(read_source_line(&mut oversized, 5).await.is_err());
+    }
 
     #[test]
     fn import_parameters_reject_invalid_sources_duplicates_and_unbounded_options() {
