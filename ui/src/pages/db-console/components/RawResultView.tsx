@@ -1,5 +1,5 @@
 import { Text } from "@octofhir/ui-kit";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import type { SqlResponse } from "@/shared/api/types";
 import classes from "../DbConsolePage.module.css";
 import { highlightJson } from "./jsonHighlight";
@@ -12,7 +12,9 @@ interface RawResultViewProps {
   filter?: string;
 }
 
-export function RawResultView({ data, error, isPending, filter }: RawResultViewProps) {
+export const RawResultView = memo(function RawResultView({
+  data, error, isPending, filter,
+}: RawResultViewProps) {
   const term = filter?.trim().toLowerCase() ?? "";
 
   const json = useMemo(() => {
@@ -53,4 +55,4 @@ export function RawResultView({ data, error, isPending, filter }: RawResultViewP
       <code>{highlightJson(json)}</code>
     </pre>
   );
-}
+});

@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import type { LogEntry, LogLevel, LogFilters } from "@/shared/api/types";
+import { createLogBuffer } from "./logBuffer";
 import { isRecord } from "@/shared/api/guards";
 
 // Generate a unique ID for log entries
@@ -161,28 +162,7 @@ export function useLogStream(options: UseLogStreamOptions = {}): UseLogStreamRet
 		levels: ["trace", "debug", "info", "warn", "error"],
 	});
 
-	const wsRef = useRef<WebSocket | null>(null);
-	const demoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-	const pendingLogsRef = useRef<LogEntry[]>([]);
-
-	// Add a log entry (respecting max entries limit)
-	const addLogEntry = useCallback(
-		(entry: LogEntry) => {
-			if (isPaused) {
-				pendingLogsRef.current.push(entry);
-				return;
-			}
-
-			setLogs((prev) => {
-				const newLogs = [...prev, entry];
-				if (newLogs.length > maxEntries) {
-					return newLogs.slice(-maxEntries);
-				}
-				return newLogs;
-			});
-		},
-		[isPaused, maxEntries]
-	);
+	const buffer = useMemo(() => createLogBuffer(maxEntries, setLogs), [maxEntries]);
 
 	// Filter logs based on current filters
 	const filteredLogs = logs.filter((log) => {
@@ -220,40 +200,26 @@ export function useLogStream(options: UseLogStreamOptions = {}): UseLogStreamRet
 		return true;
 	});
 
-	// Demo mode: generate fake logs
+	// Changing sources must not mix simulated events with real server logs.
 	useEffect(() => {
-		if (!demoMode || isPaused) {
-			if (demoIntervalRef.current) {
-				clearInterval(demoIntervalRef.current);
-				demoIntervalRef.current = null;
-			}
-			return;
-		}
-
-		setIsConnected(true);
+		buffer.clear();
 		setConnectionError(null);
+		setIsConnected(demoMode);
+		setIsPaused(false);
+		buffer.resume();
+		return buffer.reset;
+	}, [buffer, demoMode]);
 
-		// Generate initial batch
-		const initialLogs: LogEntry[] = [];
+	useEffect(() => {
+		if (!demoMode) return;
 		for (let i = 0; i < 20; i++) {
 			const entry = generateDemoLogEntry();
-			// Backdate timestamps
 			entry.timestamp = new Date(Date.now() - (20 - i) * 2000).toISOString();
-			initialLogs.push(entry);
+			buffer.append(entry);
 		}
-		setLogs(initialLogs);
-
-		// Generate new logs at interval
-		demoIntervalRef.current = setInterval(() => {
-			addLogEntry(generateDemoLogEntry());
-		}, demoInterval);
-
-		return () => {
-			if (demoIntervalRef.current) {
-				clearInterval(demoIntervalRef.current);
-			}
-		};
-	}, [demoMode, demoInterval, isPaused, addLogEntry]);
+		const timer = setInterval(() => buffer.append(generateDemoLogEntry()), demoInterval);
+		return () => clearInterval(timer);
+	}, [demoMode, demoInterval, buffer]);
 
 	// WebSocket mode (for when backend is ready)
 	useEffect(() => {
@@ -264,7 +230,6 @@ export function useLogStream(options: UseLogStreamOptions = {}): UseLogStreamRet
 
 		try {
 			const ws = new WebSocket(wsUrl);
-			wsRef.current = ws;
 
 			ws.onopen = () => {
 				setIsConnected(true);
@@ -277,7 +242,7 @@ export function useLogStream(options: UseLogStreamOptions = {}): UseLogStreamRet
 					if (!isLogEntry(entry)) {
 						throw new Error("Invalid log entry payload");
 					}
-					addLogEntry(entry);
+					buffer.append(entry);
 				} catch {
 					setConnectionError("Received an invalid log entry");
 				}
@@ -292,36 +257,23 @@ export function useLogStream(options: UseLogStreamOptions = {}): UseLogStreamRet
 			};
 
 			return () => {
+				ws.onmessage = ws.onopen = ws.onerror = ws.onclose = null;
 				ws.close();
 			};
 		} catch (error) {
 			setConnectionError(error instanceof Error ? error.message : "Failed to connect");
 		}
-	}, [demoMode, addLogEntry]);
+	}, [demoMode, buffer]);
 
 	const pause = useCallback(() => {
+		buffer.pause();
 		setIsPaused(true);
-	}, []);
+	}, [buffer]);
 
 	const resume = useCallback(() => {
+		buffer.resume();
 		setIsPaused(false);
-		// Add pending logs
-		if (pendingLogsRef.current.length > 0) {
-			setLogs((prev) => {
-				const newLogs = [...prev, ...pendingLogsRef.current];
-				pendingLogsRef.current = [];
-				if (newLogs.length > maxEntries) {
-					return newLogs.slice(-maxEntries);
-				}
-				return newLogs;
-			});
-		}
-	}, [maxEntries]);
-
-	const clear = useCallback(() => {
-		setLogs([]);
-		pendingLogsRef.current = [];
-	}, []);
+	}, [buffer]);
 
 	const setFilters = useCallback((newFilters: Partial<LogFilters>) => {
 		setFiltersState((prev) => ({ ...prev, ...newFilters }));
@@ -374,7 +326,7 @@ export function useLogStream(options: UseLogStreamOptions = {}): UseLogStreamRet
 		connectionError,
 		pause,
 		resume,
-		clear,
+		clear: buffer.clear,
 		setFilters,
 		exportLogs,
 	};

@@ -1,5 +1,6 @@
 import { authInterceptor } from "./authInterceptor";
 import { refreshAuthSession } from "./authSession";
+import { bundleLink, encodeFhirSearch, type BundleRelation, type FhirSearchParams } from "./fhirSearch";
 import { assertFhirBundle, assertFhirResource } from "./guards";
 import type {
   Bundle,
@@ -21,7 +22,6 @@ export class HttpError extends Error {
   }
 }
 
-type FhirSearchParams = Record<string, string | number | boolean | undefined>;
 type FhirCreateResource<T extends FhirResource> = Partial<T> & Pick<T, "resourceType">;
 
 /**
@@ -106,9 +106,10 @@ export class FhirClient {
             ...headers,
           },
           body: shouldIncludeBody && data ? JSON.stringify(data) : undefined,
-          signal: controller.signal,
+          signal: config.signal ? AbortSignal.any([config.signal, controller.signal]) : controller.signal,
         });
       } catch (error) {
+        if (config.signal?.aborted) throw error;
         if (error instanceof Error && error.name === "AbortError") {
           throw new Error("Request timeout");
         }
@@ -181,21 +182,16 @@ export class FhirClient {
 
   async search<T extends FhirResource = FhirResource>(
     resourceType: string,
-    params: FhirSearchParams = {}
+    params: FhirSearchParams = {},
+    signal?: AbortSignal
   ): Promise<Bundle<T>> {
-    const searchParams = new URLSearchParams();
-
-    Object.entries(params).forEach(([key, value]) => {
-      if (value === undefined) return;
-      searchParams.set(key, String(value));
-    });
-
-    const queryString = searchParams.toString();
+    const queryString = encodeFhirSearch(params);
     const url = `/${resourceType}${queryString ? `?${queryString}` : ""}`;
 
     const response = await this.request({
       method: "GET",
       url,
+      signal,
     });
 
     const bundle = assertFhirBundle(response.data, `search ${resourceType}`) as Bundle<T>;
@@ -255,7 +251,7 @@ export class FhirClient {
     method: HttpMethod,
     path: string,
     body?: unknown,
-    options?: { timeout?: number; includeCredentials?: boolean; headers?: Record<string, string> }
+    options?: { signal?: AbortSignal; timeout?: number; includeCredentials?: boolean; headers?: Record<string, string> }
   ): Promise<HttpResponse<unknown> & { responseTime: number }> {
     const startTime = performance.now();
     const response = await this.request({
@@ -263,6 +259,7 @@ export class FhirClient {
       url: path,
       data: body,
       timeout: options?.timeout,
+      signal: options?.signal,
       headers: options?.headers,
       credentials: options?.includeCredentials === false ? "omit" : "include",
     });
@@ -274,21 +271,23 @@ export class FhirClient {
   }
 
   // Bundle navigation helpers
-  async followLink(
-    bundle: FhirBundle,
-    relation: "first" | "prev" | "next" | "last"
-  ): Promise<FhirBundle | null> {
-    const link = bundle.link?.find((l) => l.relation === relation);
-    if (!link?.url) {
-      return null;
-    }
+  async followLink(bundle: FhirBundle, relation: BundleRelation): Promise<FhirBundle | null> {
+    const url = bundleLink(bundle, relation);
+    return url ? this.searchPage(url) : null;
+  }
 
+  async searchPage<T extends FhirResource = FhirResource>(
+    url: string,
+    signal?: AbortSignal,
+    resourceType?: string
+  ): Promise<Bundle<T>> {
     const response = await this.request({
       method: "GET",
-      url: sameOriginPath(link.url),
+      url: sameOriginPath(url),
+      signal,
     });
-
-    return assertFhirBundle(response.data, `follow bundle link ${relation}`);
+    const bundle = assertFhirBundle(response.data, "follow bundle link") as Bundle<T>;
+    return resourceType ? backfillBundleResourceType(bundle, resourceType) : bundle;
   }
 
   setBaseUrl(baseUrl: string): void {
@@ -345,21 +344,17 @@ class OctoFhirClient extends FhirClient {
 
   async search<T extends FhirResource = FhirResource>(
     resourceType: string,
-    params: Record<string, string | number> = {}
+    params: FhirSearchParams = {},
+    signal?: AbortSignal
   ): Promise<Bundle<T>> {
     const baseUrl = this.getBaseUrlForResource(resourceType);
-    const searchParams = new URLSearchParams();
-
-    Object.entries(params).forEach(([key, value]) => {
-      searchParams.set(key, String(value));
-    });
-
-    const queryString = searchParams.toString();
+    const queryString = encodeFhirSearch(params);
     const url = `${baseUrl}/${resourceType}${queryString ? `?${queryString}` : ""}`;
 
     const response = await this.customRequest({
       method: "GET",
       url,
+      signal,
     });
 
     const bundle = assertFhirBundle(response.data, `search ${resourceType}`) as Bundle<T>;

@@ -373,3 +373,30 @@ async fn pagination_fetches_one_lookahead_and_preserves_page_boundaries() {
     }
     pool.close().await;
 }
+
+#[tokio::test]
+async fn indexed_string_arrays_preserve_absent_null_and_scalar_values() {
+    let (_container, pool, _) = observation_fixture().await;
+    octofhir_db_postgres::functional_indexes::create_default_search_indexes(
+        &pool,
+        &registry(),
+        &[],
+        &UnusedResolver,
+    )
+    .await;
+    // Existing GIN entries must still describe the normalized values after an upgrade.
+    let mismatches: i64 = sqlx_core::query_scalar::query_scalar(
+        r#"SELECT count(*) FROM (VALUES
+            (NULL::jsonb), ('null'), ('false'), ('"hello"'), ('42'),
+            ('{}'), ('[]'), ('[null,3,4]'), ('[["a"],"b","b"]')
+        ) t(v)
+        WHERE fhir_arr(v) IS DISTINCT FROM CASE
+            WHEN v IS NULL THEN '[]'::jsonb
+            WHEN jsonb_typeof(v) = 'array' THEN v
+            ELSE jsonb_build_array(v) END"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mismatches, 0);
+}

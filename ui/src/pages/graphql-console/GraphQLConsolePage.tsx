@@ -1,3 +1,5 @@
+// GraphiQL uses Monaco directly, outside the shared editor theme.
+import "@/shared/monaco/config";
 import { useMemo } from "react";
 import { GraphiQL } from "graphiql";
 import { createGraphiQLFetcher } from "@graphiql/toolkit";

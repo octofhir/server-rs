@@ -1,8 +1,8 @@
-import Editor, { type OnChange, type OnMount } from "@monaco-editor/react";
+import Editor, { type OnChange, type OnMount, type OnValidate } from "@monaco-editor/react";
 import { useColorScheme } from "@octofhir/ui-kit";
 import type * as Monaco from "monaco-editor";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ensureOctofhirThemes, OCTOFHIR_THEME_DARK, OCTOFHIR_THEME_LIGHT } from "./lspClient";
+import { ensureOctofhirThemes, OCTOFHIR_THEME_DARK, OCTOFHIR_THEME_LIGHT } from "./theme";
 import { bindEditorKey } from "./keybinding";
 
 ensureOctofhirThemes();
@@ -114,27 +114,14 @@ export function JsonEditor({
 
       // Take focus only for editing; a read-only viewer would swallow page shortcuts (j/k, e, Esc).
       if (!readOnly) editor.focus();
-
-      // Setup validation listener if callback provided
-      if (onValidationError) {
-        if (model) {
-          // Listen for marker changes (validation errors)
-          monaco.editor.onDidChangeMarkers(([resource]) => {
-            if (model.uri.toString() === resource.toString()) {
-              const markers = monaco.editor.getModelMarkers({ resource });
-              if (markers.length > 0) {
-                // Get first error message
-                const firstError = markers[0];
-                onValidationError(firstError.message);
-              } else {
-                onValidationError(undefined);
-              }
-            }
-          });
-        }
-      }
     },
-    [onExecute, onValidationError, readOnly]
+    [onExecute, readOnly]
+  );
+
+  // The React wrapper watches all changed model URIs and disposes the listener with the editor.
+  const handleValidate: OnValidate = useCallback(
+    (markers) => onValidationError?.(markers[0]?.message),
+    [onValidationError]
   );
 
   // The highlighted range, kept in view.
@@ -167,13 +154,6 @@ export function JsonEditor({
     [onChange]
   );
 
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      editorRef.current?.dispose();
-    };
-  }, []);
-
   // Configure JSON Schema for autocomplete/validation when schema changes
   useEffect(() => {
     if (monacoRef.current && schema) {
@@ -193,6 +173,7 @@ export function JsonEditor({
         value={value}
         onChange={handleChange}
         onMount={handleEditorDidMount}
+        onValidate={handleValidate}
         options={{
           automaticLayout: true,
           minimap: { enabled: false },

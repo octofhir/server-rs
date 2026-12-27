@@ -2,17 +2,27 @@
 //! Each lane owns one operation on one table. No timers: while one commit
 //! waits for WAL, independent callers can accumulate for the next statement.
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use octofhir_storage::{DynStorage, RawStoredResource, StorageError, StoredResource, Transaction};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::WriteMode;
+use super::{AppState, LocalReferenceSet, PreparedWrite, WriteError, WriteMode};
 use crate::lifecycle::BackgroundRuntime;
 
 const LIMIT: usize = 64;
 
+// The original request body must survive ID allocation and the move into
+// create_batch. Each policy sees only its own caller and row snapshots.
+struct Check {
+    state: AppState,
+    write: PreparedWrite,
+    candidate: Value,
+}
+
 struct Job {
+    check: Option<Box<Check>>,
     id: String,
     body: Value,
     reply: oneshot::Sender<Reply>,
@@ -23,9 +33,39 @@ enum Reply {
     Stored(RawStoredResource),
     Deleted,
     Error(StorageError),
+    Checked(Box<Result<(RawStoredResource, bool), WriteError>>),
 }
 
-pub(crate) struct Groups(HashMap<String, HashMap<WriteMode, mpsc::Sender<Job>>>);
+// Measured on the authenticated REST path: at 12 concurrent callers the
+// extra queue wait dominates, while at 48 sharing WAL flushes wins. Count
+// eligible requests per table and verb, including those still writing alone.
+const MIN_CHECKED_IN_FLIGHT: usize = 16;
+
+struct Lane {
+    queue: mpsc::Sender<Job>,
+    active: AtomicUsize,
+}
+
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    fn enter(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self(active)
+    }
+
+    fn busy(&self) -> bool {
+        self.0.load(Ordering::Relaxed) >= MIN_CHECKED_IN_FLIGHT
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct Groups(HashMap<String, HashMap<WriteMode, Lane>>);
 
 impl Groups {
     pub(crate) fn start(
@@ -41,7 +81,13 @@ impl Groups {
             let mut lanes = HashMap::new();
             for mode in [WriteMode::Create, WriteMode::Update, WriteMode::Delete] {
                 let (tx, mut rx) = mpsc::channel(LIMIT);
-                lanes.insert(mode, tx);
+                lanes.insert(
+                    mode,
+                    Lane {
+                        queue: tx,
+                        active: AtomicUsize::new(0),
+                    },
+                );
                 let storage = storage.clone();
                 let stop = runtime.cancellation.clone();
                 let rt = rt.clone();
@@ -65,17 +111,31 @@ impl Groups {
         Self(groups)
     }
 
-    async fn submit(&self, rt: &str, mode: WriteMode, id: &str, body: &Value) -> Reply {
-        let Some(queue) = self.0.get(rt).and_then(|lanes| lanes.get(&mode)) else {
+    async fn submit(
+        &self,
+        rt: &str,
+        mode: WriteMode,
+        id: &str,
+        body: &Value,
+        check: Option<(&AppState, &PreparedWrite)>,
+    ) -> Reply {
+        let Some(lane) = self.0.get(rt).and_then(|lanes| lanes.get(&mode)) else {
             return Reply::Single;
         };
         let (reply, result) = oneshot::channel();
         let job = Job {
+            check: check.map(|(state, write)| {
+                Box::new(Check {
+                    state: state.clone(),
+                    write: write.clone(),
+                    candidate: body.clone(),
+                })
+            }),
             id: id.to_owned(),
             body: body.clone(),
             reply,
         };
-        if queue.try_send(job).is_err() {
+        if lane.queue.try_send(job).is_err() {
             return Reply::Single;
         }
         result.await.unwrap_or_else(|_| {
@@ -103,6 +163,7 @@ impl Groups {
                 mode,
                 payload["id"].as_str().unwrap_or_default(),
                 payload,
+                None,
             )
             .await
         {
@@ -110,7 +171,7 @@ impl Groups {
             Reply::Error(e) => Err(e),
             Reply::Single if update => storage.update_raw(payload, None).await,
             Reply::Single => storage.create_raw(payload).await,
-            Reply::Deleted => unreachable!(),
+            Reply::Deleted | Reply::Checked(_) => unreachable!(),
         }
     }
 
@@ -120,12 +181,107 @@ impl Groups {
         rt: &str,
         id: &str,
     ) -> Result<(), StorageError> {
-        match self.submit(rt, WriteMode::Delete, id, &Value::Null).await {
+        match self
+            .submit(rt, WriteMode::Delete, id, &Value::Null, None)
+            .await
+        {
             Reply::Deleted => Ok(()),
             Reply::Single => storage.delete(rt, id).await,
             Reply::Error(e) => Err(e),
-            Reply::Stored(_) => unreachable!(),
+            Reply::Stored(_) | Reply::Checked(_) => unreachable!(),
         }
+    }
+}
+
+impl PreparedWrite {
+    /// Only unconditional REST interactions may share a commit. Transactions,
+    /// speculative validation, reference locks and scoped queries stay isolated.
+    pub(crate) async fn run_direct(
+        &self,
+        state: &AppState,
+        candidate: &Value,
+        refs: &LocalReferenceSet,
+        if_match: Option<&str>,
+    ) -> Result<(RawStoredResource, bool), WriteError> {
+        let eligible = self.policy.is_some()
+            && !self.constrained
+            && if_match.is_none()
+            && matches!(self.mode, WriteMode::Create | WriteMode::Update)
+            && self.resource_type != "AccessPolicy"
+            && refs.all.is_empty()
+            && refs.groups.is_empty()
+            && refs.snapshots.is_empty()
+            && refs.versions.is_empty()
+            && refs.aliases.is_empty();
+        let in_flight = if eligible {
+            state
+                .write_groups
+                .0
+                .get(&self.resource_type)
+                .and_then(|lanes| lanes.get(&self.mode))
+                .map(|lane| InFlight::enter(&lane.active))
+        } else {
+            None
+        };
+        if in_flight.as_ref().is_some_and(InFlight::busy) {
+            match state
+                .write_groups
+                .submit(
+                    &self.resource_type,
+                    self.mode,
+                    self.id.as_deref().unwrap_or_default(),
+                    candidate,
+                    Some((state, self)),
+                )
+                .await
+            {
+                Reply::Stored(row) => return Ok((row, self.mode == WriteMode::Create)),
+                Reply::Single => {}
+                Reply::Error(error) => return Err(error.into()),
+                Reply::Checked(result) => return *result,
+                Reply::Deleted => unreachable!(),
+            }
+        }
+        let result = self
+            .run(state, Some(candidate), refs, if_match, true)
+            .await?;
+        let created = result.created;
+        Ok((result.into_raw(), created))
+    }
+}
+
+async fn check_rows(
+    jobs: &[Job],
+    rows: &HashMap<String, StoredResource>,
+) -> Result<(), (usize, WriteError)> {
+    for (index, job) in jobs.iter().enumerate() {
+        if let Some(check) = &job.check {
+            check
+                .write
+                .authorize_snapshot(&check.state, &rows[&job.id], Some(&check.candidate))
+                .await
+                .map_err(|error| (index, error))?;
+        }
+    }
+    Ok(())
+}
+
+// Explicit denial is final for this caller. Other callers can retry separately
+// only after PostgreSQL confirms the rollback.
+async fn reject(
+    tx: Box<dyn Transaction>,
+    jobs: &mut Vec<Job>,
+    (index, error): (usize, WriteError),
+) {
+    match tx.rollback().await {
+        Ok(()) => {
+            let _ = jobs
+                .swap_remove(index)
+                .reply
+                .send(Reply::Checked(Box::new(Err(error))));
+            retry(jobs);
+        }
+        Err(e) => fail(jobs, e),
     }
 }
 
@@ -135,6 +291,26 @@ async fn flush(storage: &DynStorage, rt: &str, mode: WriteMode, jobs: &mut Vec<J
     }
     if jobs.len() == 1 {
         let job = jobs.pop().unwrap();
+        // A lone request needs no extra round trips for batch setup. Keep the
+        // lane busy while it commits so concurrent callers can form a group.
+        if let Some(check) = job.check {
+            let result = check
+                .write
+                .run(
+                    &check.state,
+                    Some(&job.body),
+                    &LocalReferenceSet::default(),
+                    None,
+                    true,
+                )
+                .await
+                .map(|result| {
+                    let created = result.created;
+                    (result.into_raw(), created)
+                });
+            let _ = job.reply.send(Reply::Checked(Box::new(result)));
+            return;
+        }
         let result = match mode {
             WriteMode::Create => storage.create_raw(&job.body).await.map(Reply::Stored),
             WriteMode::Update => storage.update_raw(&job.body, None).await.map(Reply::Stored),
@@ -159,6 +335,22 @@ async fn flush(storage: &DynStorage, rt: &str, mode: WriteMode, jobs: &mut Vec<J
         Ok(tx) => tx,
         Err(_) => return retry(jobs),
     };
+    if mode == WriteMode::Update && jobs.iter().any(|j| j.check.is_some()) {
+        let keys: Vec<_> = ids.iter().cloned().collect();
+        let Ok(previous) = tx.read_many_for_update(rt, &keys).await else {
+            return rollback(tx, jobs).await;
+        };
+        let rows: HashMap<_, _> = previous
+            .into_iter()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        if !ids.iter().all(|id| rows.contains_key(id)) {
+            return rollback(tx, jobs).await;
+        }
+        if let Err(denied) = check_rows(jobs, &rows).await {
+            return reject(tx, jobs, denied).await;
+        }
+    }
     let result = write_rows(&mut *tx, rt, mode, jobs).await;
     let mut rows: HashMap<_, _> = match result {
         Ok(rows) => rows.into_iter().map(|row| (row.id.clone(), row)).collect(),
@@ -172,6 +364,9 @@ async fn flush(storage: &DynStorage, rt: &str, mode: WriteMode, jobs: &mut Vec<J
     {
         // A missing PUT target needs the ordinary update-as-create path.
         return rollback(tx, jobs).await;
+    }
+    if let Err(denied) = check_rows(jobs, &rows).await {
+        return reject(tx, jobs, denied).await;
     }
     // EventedTransaction publishes the snapshots only after a successful
     // commit. A lost commit acknowledgement must never trigger a replay.
@@ -238,12 +433,28 @@ mod tests {
     use std::sync::Arc;
     use testcontainers::{ImageExt, runners::AsyncRunner};
 
+    #[test]
+    fn grouping_tracks_live_callers_and_resets_on_drop() {
+        let active = AtomicUsize::new(0);
+        let waiting: Vec<_> = (1..MIN_CHECKED_IN_FLIGHT)
+            .map(|_| InFlight::enter(&active))
+            .collect();
+        assert!(!waiting[0].busy());
+        let last = InFlight::enter(&active);
+        assert!(last.busy());
+        drop(last);
+        assert!(!waiting[0].busy());
+        drop(waiting);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
     async fn dispatch(storage: &DynStorage, mode: WriteMode, bodies: &[Value]) -> Vec<Reply> {
         let mut jobs = Vec::new();
         let mut receivers = Vec::new();
         for body in bodies {
             let (reply, rx) = oneshot::channel();
             jobs.push(Job {
+                check: None,
                 id: body["id"].as_str().unwrap_or_default().into(),
                 body: body.clone(),
                 reply,

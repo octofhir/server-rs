@@ -78,7 +78,6 @@ export function ValidationPage() {
   const [run, setRun] = useState<RunState | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
   const abort = useRef<AbortController | null>(null);
-  const buffer = useRef<ResourceResult[]>([]);
 
   const debouncedProfile = useDebouncedValue(profileQuery, 250);
   const profiles = useQuery({
@@ -94,7 +93,10 @@ export function ValidationPage() {
   }));
 
   // Stop a run when the page goes away.
-  useEffect(() => () => abort.current?.abort(), []);
+  useEffect(() => () => {
+    abort.current?.abort();
+    abort.current = null;
+  }, []);
 
   const running = run != null && run.finishedAt == null;
 
@@ -103,15 +105,16 @@ export function ValidationPage() {
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
-    buffer.current = [];
+    let buffer: ResourceResult[] = [];
     setSelectedGroup(null);
     const startedAt = Date.now();
     setRun({ type, fetched: 0, results: [], startedAt });
 
     const flush = window.setInterval(() => {
-      const pending = buffer.current;
+      if (abort.current !== controller) return;
+      const pending = buffer;
       if (pending.length === 0) return;
-      buffer.current = [];
+      buffer = [];
       setRun((current) => (current ? { ...current, results: [...current.results, ...pending] } : current));
     }, FLUSH_MS);
 
@@ -124,26 +127,25 @@ export function ValidationPage() {
         limit: Number(sample),
         signal: controller.signal,
         onFetched: (fetched) => setRun((current) => (current ? { ...current, fetched } : current)),
-        onResult: (result) => buffer.current.push(result),
+        onResult: (result) => buffer.push(result),
       });
     } catch (failure) {
       error = failure instanceof Error ? failure.message : "The run failed.";
     } finally {
       window.clearInterval(flush);
-      const pending = buffer.current;
-      buffer.current = [];
-      setRun((current) =>
-        current
-          ? {
-              ...current,
-              results: [...current.results, ...pending],
-              finishedAt: Date.now(),
-              cancelled: controller.signal.aborted,
-              error,
-            }
-          : current
-      );
     }
+    if (abort.current !== controller) return;
+    setRun((current) =>
+      current
+        ? {
+            ...current,
+            results: [...current.results, ...buffer],
+            finishedAt: Date.now(),
+            cancelled: controller.signal.aborted,
+            error,
+          }
+        : current
+    );
   };
 
   const results = run?.results ?? [];
@@ -302,7 +304,10 @@ export function ValidationPage() {
               activeRowId={selectedGroup ?? undefined}
               onRowClick={(group) => setSelectedGroup((key) => (key === group.key ? null : group.key))}
               maxHeight={440}
-              emptyState={running ? "No issues so far." : "No issues: every resource is valid."}
+              emptyState={running ? "No issues so far."
+                : run.error || run.cancelled ? "Validation incomplete."
+                : results.length === 0 ? "No matching resources."
+                : "No issues found in the validated sample."}
             />
           </section>
 

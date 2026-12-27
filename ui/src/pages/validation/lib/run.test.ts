@@ -2,6 +2,12 @@ import { describe, expect, it } from "vitest";
 import { groupIssues } from "./run";
 
 describe("validation issue groups", () => {
+  it("lists a resource only once per issue group in first-seen order", () => {
+    const issue = { severity: "error" as const, message: "Invalid code" };
+    const results = ["b", "a", "b"].map((id) => ({ id, issues: [issue, issue] }));
+    expect(groupIssues(results)[0].resourceIds).toEqual(["b", "a"]);
+  });
+
   it("groups by message and path shape, errors first, most affected first", () => {
     const groups = groupIssues([
       {

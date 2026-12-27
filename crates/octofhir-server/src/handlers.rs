@@ -124,19 +124,28 @@ fn validate_bundle_entry(entry: &Value) -> Result<(), ApiError> {
     validate_payload_structure(resource_type, resource, &policy).map_err(ApiError::bad_request)
 }
 
-async fn validate_bundle_writes(
+#[derive(Clone, Copy)]
+pub(crate) enum BundleValidation {
+    Skip,
+    Validate { parallelism: usize },
+}
+
+impl BundleValidation {
+    pub(crate) fn new(skip: bool, parallelism: usize) -> Self {
+        if skip {
+            Self::Skip
+        } else {
+            Self::Validate { parallelism }
+        }
+    }
+}
+
+async fn validate_partition(
     state: &crate::server::AppState,
     resources: &[Arc<Value>],
-    candidates: Arc<HashMap<String, Arc<Value>>>,
-) -> Result<LocalReferenceSet, ApiError> {
-    let resolver = Arc::new(
-        crate::operations::validation_reference::ValidationReferenceResolver::for_write_graph(
-            state,
-            candidates.clone(),
-        ),
-    );
-    let mut references = LocalReferenceSet::default();
-    let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
+    resolver: &Arc<crate::operations::validation_reference::ValidationReferenceResolver>,
+) -> Result<Vec<LocalReferenceSet>, ApiError> {
+    let mut references = Vec::new();
     for resource in resources {
         let local = local_reference_set(resource, state)?;
         let profiles = crate::validation::ValidationService::schemas_for(
@@ -150,6 +159,61 @@ async fn validate_bundle_writes(
         if !outcome.valid {
             return Err(validation_error(outcome));
         }
+        if !local.all.is_empty()
+            || !local.aliases.is_empty()
+            || !local.versions.is_empty()
+            || !local.groups.is_empty()
+        {
+            references.push(local);
+        }
+    }
+    Ok(references)
+}
+
+async fn validate_bundle_writes(
+    state: &crate::server::AppState,
+    resources: &[Arc<Value>],
+    candidates: Arc<HashMap<String, Arc<Value>>>,
+    parallelism: usize,
+) -> Result<LocalReferenceSet, ApiError> {
+    let resolver = Arc::new(
+        crate::operations::validation_reference::ValidationReferenceResolver::for_write_graph(
+            state,
+            candidates.clone(),
+        ),
+    );
+    // Validation is CPU-heavy. Only bulk import opts in, before opening the
+    // write transaction. Share the graph and resolver across all partitions.
+    let workers = parallelism.clamp(1, 4).min(resources.len().div_ceil(128));
+    let locals = if workers <= 1 {
+        validate_partition(state, resources, &resolver).await?
+    } else {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, chunk) in resources
+            .chunks(resources.len().div_ceil(workers))
+            .enumerate()
+        {
+            let state = state.clone();
+            let chunk = chunk.to_vec();
+            let resolver = resolver.clone();
+            tasks
+                .spawn(async move { (index, validate_partition(&state, &chunk, &resolver).await) });
+        }
+        let mut parts = Vec::with_capacity(workers);
+        while let Some(part) = tasks.join_next().await {
+            parts.push(part.map_err(|_| ApiError::internal("Import validation worker failed"))?);
+        }
+        // Completion order must not change which invalid entry the caller sees.
+        parts.sort_unstable_by_key(|(index, _)| *index);
+        let mut locals = Vec::new();
+        for (_, part) in parts {
+            locals.extend(part?);
+        }
+        locals
+    };
+    let mut references = LocalReferenceSet::default();
+    let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
+    for local in locals {
         // Targets written by this same transaction exist at commit by
         // construction; only references leaving the bundle need a lookup.
         references.all.extend(
@@ -1489,16 +1553,17 @@ pub(crate) async fn create_resource_with_object(
                 write
                     .run_binary_create(&state, &payload, &local_references, object)
                     .await
+                    .map(|result| {
+                        let created = result.created;
+                        (result.into_raw(), created)
+                    })
             } else {
                 write
-                    .run(&state, Some(&payload), &local_references, None, true)
+                    .run_direct(&state, &payload, &local_references, None)
                     .await
             };
             match result {
-                Ok(result) => {
-                    let created = result.created;
-                    (result.into_raw(), created)
-                }
+                Ok(stored) => stored,
                 Err(error) => return Err(map_write_error(error, &payload, &state).await),
             }
         }
@@ -2544,19 +2609,10 @@ pub async fn update_resource(
         )
         .await?;
         match write
-            .run(
-                &state,
-                Some(&payload),
-                &local_references,
-                if_match.as_deref(),
-                true,
-            )
+            .run_direct(&state, &payload, &local_references, if_match.as_deref())
             .await
         {
-            Ok(result) => {
-                let created = result.created;
-                (result.into_raw(), created)
-            }
+            Ok(stored) => stored,
             Err(error) => return Err(map_write_error(error, &payload, &state).await),
         }
     };
@@ -5322,7 +5378,7 @@ pub async fn transaction_handler(
                 &state,
                 bundle,
                 bundle_include_resource,
-                skip_validation,
+                BundleValidation::new(skip_validation, 1),
                 &prepared_searches,
                 &prepared_reads,
                 &mut prepared_writes,
@@ -5347,7 +5403,7 @@ pub async fn transaction_handler(
 pub(crate) async fn execute_worker_write_chunk(
     state: &crate::server::AppState,
     entries: Vec<Value>,
-    skip_validation: bool,
+    validation: BundleValidation,
     step: crate::async_jobs::CheckpointStep,
 ) -> Result<Value, ApiError> {
     let claim = crate::async_jobs::current_execution_claim()
@@ -5380,7 +5436,7 @@ pub(crate) async fn execute_worker_write_chunk(
             state,
             bundle,
             false,
-            skip_validation,
+            validation,
             &HashMap::new(),
             &HashMap::new(),
             &mut writes,
@@ -5411,7 +5467,7 @@ pub(crate) async fn execute_trusted_write_chunk(
             state,
             bundle,
             false,
-            true,
+            BundleValidation::Skip,
             &HashMap::new(),
             &HashMap::new(),
             &mut writes,
@@ -5430,7 +5486,7 @@ async fn process_transaction(
     state: &crate::server::AppState,
     mut bundle: Value,
     include_resource: bool,
-    skip_validation: bool,
+    validation: BundleValidation,
     prepared_searches: &HashMap<usize, PreparedBundleSearch>,
     prepared_reads: &HashMap<usize, crate::authorization::PreparedRead>,
     prepared_writes: &mut crate::write::PreparedTransactionWrites,
@@ -6046,9 +6102,7 @@ async fn process_transaction(
         }
     }
 
-    let reference_checks = if skip_validation {
-        LocalReferenceSet::default()
-    } else {
+    let reference_checks = if let BundleValidation::Validate { parallelism } = validation {
         let mut candidates = HashMap::new();
         let mut validation_resources = Vec::new();
         for (index, entry) in &resolved_entries {
@@ -6081,7 +6135,15 @@ async fn process_transaction(
                 candidates.insert(format!("{resource_type}/{id}"), snapshot);
             }
         }
-        validate_bundle_writes(state, &validation_resources, Arc::new(candidates)).await?
+        validate_bundle_writes(
+            state,
+            &validation_resources,
+            Arc::new(candidates),
+            parallelism,
+        )
+        .await?
+    } else {
+        LocalReferenceSet::default()
     };
 
     // Phase 3: Execute all entries in one database transaction.

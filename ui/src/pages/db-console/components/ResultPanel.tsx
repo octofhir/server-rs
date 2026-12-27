@@ -20,7 +20,7 @@ import {
   Table as TableIcon,
   Waypoints,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import classes from "../DbConsolePage.module.css";
 import type { StreamEntry } from "../types";
 import { ExplainPane } from "./ExplainPane";
@@ -49,15 +49,13 @@ function copyText(text: string): void {
 export function ResultPanel({ entry }: ResultPanelProps) {
   const [tab, setTab] = useState<ResultTab>("table");
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
 
   const result = entry?.status === "success" ? entry.result : undefined;
   const error = entry?.status === "error" && entry.error ? new Error(entry.error) : null;
   const isPending = entry?.status === "pending";
   const hasRows = !!result && result.rowCount > 0;
   const hasExplain = !!entry?.explainData;
-
-  const jsonText = useMemo(() => (result ? resultToJSON(result) : ""), [result]);
-  const csvText = useMemo(() => (result ? resultToCSV(result.columns, result.rows) : ""), [result]);
 
   const dataTab = tab === "table" || tab === "raw";
 
@@ -183,12 +181,20 @@ export function ResultPanel({ entry }: ResultPanelProps) {
           {hasRows && (
             <>
               <Tooltip label="Copy as JSON">
-                <ActionIcon variant="subtle" size="sm" onClick={() => copyText(jsonText)}>
+                <ActionIcon
+                  variant="subtle"
+                  size="sm"
+                  onClick={() => result && copyText(resultToJSON(result))}
+                >
                   <Braces size={14} />
                 </ActionIcon>
               </Tooltip>
               <Tooltip label="Copy as CSV">
-                <ActionIcon variant="subtle" size="sm" onClick={() => copyText(csvText)}>
+                <ActionIcon
+                  variant="subtle"
+                  size="sm"
+                  onClick={() => result && copyText(resultToCSV(result.columns, result.rows))}
+                >
                   <FileSpreadsheet size={14} />
                 </ActionIcon>
               </Tooltip>
@@ -208,10 +214,16 @@ export function ResultPanel({ entry }: ResultPanelProps) {
 
       <div className={classes.resultBody}>
         {tab === "table" && (
-          <ResultsTable data={result} error={error} isPending={isPending} filter={search} />
+          <ResultsTable
+            key={entry.id}
+            data={result}
+            error={error}
+            isPending={isPending}
+            filter={deferredSearch}
+          />
         )}
         {tab === "raw" && (
-          <RawResultView data={result} error={error} isPending={isPending} filter={search} />
+          <RawResultView data={result} error={error} isPending={isPending} filter={deferredSearch} />
         )}
         {tab === "explain" && (
           <ExplainPane data={entry.explainData} error={null} isPending={false} />

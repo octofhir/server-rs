@@ -95,6 +95,11 @@ macro_rules! embedded_migrations {
                 "date_index_bounds",
                 include_str!("../../migrations/20261226000001_date_index_bounds.sql"),
             ),
+            (
+                20261227000001i64,
+                "sparse_date_paths",
+                include_str!("../../migrations/20261227000001_sparse_date_paths.sql"),
+            ),
         ]
     };
 }

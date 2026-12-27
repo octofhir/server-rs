@@ -82,7 +82,13 @@ pub(crate) async fn commit(
     }
     if let Some(step) = step {
         if changed {
-            crate::handlers::execute_worker_write_chunk(state, entries, false, step).await?;
+            crate::handlers::execute_worker_write_chunk(
+                state,
+                entries,
+                crate::handlers::BundleValidation::Validate { parallelism: 1 },
+                step,
+            )
+            .await?;
         } else {
             state
                 .async_job_manager

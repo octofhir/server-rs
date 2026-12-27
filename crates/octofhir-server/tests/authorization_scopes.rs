@@ -118,6 +118,7 @@ async fn smart_grant_scenario() {
     config.search.max_valueset_expansion = 10;
     config.validation.check_target_profile = true;
     config.auth.policy.quickjs_enabled = true;
+    config.server.grouped_write_types = vec!["Patient".into()];
     config.validation.allow_skip_validation = true;
     let terminology_server = tokio::spawn(async move {
         let app = axum::Router::new().route(
@@ -5365,6 +5366,56 @@ async fn conditional_create_policies(
         "matching conditional POST must authorize the actual stored row"
     );
     let transaction_create = token(base, "system/Patient.c").await;
+    // A rejected candidate must not be committed or retried without its
+    // policy. Other requests sharing the same write lane still succeed.
+    let requests = (0..72).map(|index| {
+        let value = if index % 3 == 0 { "policy" } else { "allowed" };
+        client
+            .post(&patients)
+            .bearer_auth(&transaction_create)
+            .json(&json!({"resourceType":"Patient","active":true,
+                "identifier":[{"system":"urn:group-check","value":value}]}))
+            .send()
+    });
+    let mut created = Vec::new();
+    for (index, result) in futures::future::join_all(requests)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        let response = result.unwrap();
+        if index % 3 == 0 {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        } else {
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let row: Value = response.json().await.unwrap();
+            assert_eq!(row["identifier"][0]["value"], "allowed");
+            created.push(row["id"].as_str().unwrap().to_owned());
+        }
+    }
+    let forbidden: Value = client
+        .get(&patients)
+        .bearer_auth(full)
+        .query(&[("identifier", "urn:group-check|policy")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(forbidden["total"], 0);
+    for id in created {
+        client
+            .delete(format!("{patients}/{id}"))
+            .bearer_auth(full)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
     for (condition, resource) in [
         (
             "identifier=urn:conditional%7Cpolicy",

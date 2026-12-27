@@ -1,6 +1,4 @@
-// Configure Monaco web workers before any Monaco imports
 import { UIProvider } from "@octofhir/ui-kit";
-import "@/shared/monaco/config";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";

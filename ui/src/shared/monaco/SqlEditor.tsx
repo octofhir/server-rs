@@ -3,8 +3,6 @@ import type * as Monaco from "monaco-editor";
 import { useCallback, useEffect, useRef } from "react";
 import { useOctoMonacoTheme } from "./theme";
 
-// Monaco config is imported at app entry point (@/shared/monaco/config)
-
 import {
   bindModelToLanguageServer,
   buildPgLspUrl,

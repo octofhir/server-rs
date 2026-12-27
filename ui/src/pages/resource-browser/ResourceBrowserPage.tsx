@@ -43,22 +43,22 @@ import {
   getFhirCatalogCategoryOptions,
   getFhirCatalogTypeViews,
 } from "@/entities/fhir-catalog";
-import { getFhirBundleResources } from "@/entities/fhir-resource";
 import { HttpError } from "@/shared/api/fhirClient";
-import { assertFhirResource, isRecord } from "@/shared/api/guards";
+import { bundleLink, parseFhirSearch } from "@/shared/api/fhirSearch";
+import { isRecord } from "@/shared/api/guards";
 import { isTypingTarget } from "@/shared/lib/keyboard";
 import {
   useDeleteResource,
-  useFollowBundleLink,
   useJsonSchema,
   useResource,
   useResourceSearch,
   useResourceTypesCategorized,
   useUpdateResource,
 } from "@/shared/api/hooks";
-import type { FhirBundle, FhirOperationOutcome, FhirResource } from "@/shared/api/types";
+import type { FhirOperationOutcome, FhirResource } from "@/shared/api/types";
 import { JsonEditor } from "@/shared/monaco/JsonEditor";
 import { ToolWorkspaceLayout } from "@/widgets/tool-workspace";
+import { browserRows, parseEditedResource } from "./lib/identity";
 import type { ResourceVersion } from "./lib/versions";
 import classes from "./ResourceBrowserPage.module.css";
 import { ResourceHistory } from "./ui/ResourceHistory";
@@ -93,15 +93,6 @@ const SPLIT_HIDDEN_COLUMNS = new Set(["version", "updated"]);
 interface ResourceRow {
   id: string;
   resource: FhirResource;
-}
-
-/** Parses `name=anna&_sort=-birthdate` into search params; a leading `?` is allowed. */
-function parseQuery(text: string): Record<string, string> {
-  const params: Record<string, string> = {};
-  for (const [key, value] of new URLSearchParams(text.trim().replace(/^\?/, ""))) {
-    if (key) params[key] = value;
-  }
-  return params;
 }
 
 function resourceStatus(resource: FhirResource): string | undefined {
@@ -142,12 +133,16 @@ export function ResourceBrowserPage() {
   const [isEditMode, setIsEditMode] = useState(false);
   const [detailView, setDetailView] = useState<"json" | "history">("json");
   const [editedResource, setEditedResource] = useState("");
-  const [currentBundle, setCurrentBundle] = useState<FhirBundle | null>(null);
   // The applied search lives in the URL (`?q=name=anna`) so it survives reloads and can be shared.
   const [urlParams, setUrlParams] = useSearchParams();
   const appliedQuery = urlParams.get("q") ?? "";
+  const suffix = appliedQuery ? "?" + new URLSearchParams({ q: appliedQuery }) : "";
+  // Only follow server-supplied links for the active type and filters. A late
+  // response belongs to its own query cache entry and cannot replace this page.
+  const [page, setPage] = useState<{ type: string; query: string; url: string } | null>(null);
+  const pageUrl = page && page.type === selectedType && page.query === appliedQuery ? page.url : undefined;
   const [queryText, setQueryText] = useState(appliedQuery);
-  const searchParams = useMemo(() => ({ _count: 50, ...parseQuery(appliedQuery) }), [appliedQuery]);
+  const searchParams = useMemo(() => ({ _count: 50, ...parseFhirSearch(appliedQuery) }), [appliedQuery]);
   // Rows ticked for bulk actions (x or the checkbox); separate from the row open in the panel.
   const [checked, setChecked] = useState<string[]>([]);
   const [saveError, setSaveError] = useState<{
@@ -163,12 +158,12 @@ export function ResourceBrowserPage() {
     refetch: refetchResourceTypes,
   } = useResourceTypesCategorized();
   const {
-    data: searchBundle,
+    data: currentBundle,
     isLoading: searchLoading,
     isError: searchError,
     error: searchErrorObj,
     refetch: refetchSearch,
-  } = useResourceSearch(selectedType ?? "", searchParams, { enabled: !!selectedType });
+  } = useResourceSearch(selectedType ?? "", searchParams, { enabled: !!selectedType, pageUrl });
   const {
     data: selectedResource,
     isLoading: resourceLoading,
@@ -181,28 +176,21 @@ export function ResourceBrowserPage() {
   const { data: jsonSchema } = useJsonSchema(selectedType ?? undefined);
   const jsonSchemaObject = isRecord(jsonSchema) ? jsonSchema : undefined;
   const updateMutation = useUpdateResource();
-  const followLinkMutation = useFollowBundleLink();
 
   // Reset browser state when the route resource type changes
   // biome-ignore lint/correctness/useExhaustiveDependencies: resetting state intentionally keys off selectedType
   useEffect(() => {
-    setCurrentBundle(null);
+    setPage(null);
     setIsEditMode(false);
     setSaveError(null);
     setChecked([]);
   }, [selectedType]);
 
   useEffect(() => {
+    setPage(null);
     setQueryText(appliedQuery);
     setChecked([]);
   }, [appliedQuery]);
-
-  // Update current bundle when search bundle changes
-  useEffect(() => {
-    if (searchBundle) {
-      setCurrentBundle(searchBundle);
-    }
-  }, [searchBundle]);
 
   // Update edited resource when selected resource changes
   useEffect(() => {
@@ -245,14 +233,9 @@ export function ResourceBrowserPage() {
   }, [categorizedTypes, categoryFilter, typeFilter]);
   const filteredTypeViews = useMemo(() => getFhirCatalogTypeViews(filteredTypes), [filteredTypes]);
 
-  // Extract resources from current bundle
-  const resources = useMemo(() => {
-    return getFhirBundleResources(currentBundle);
-  }, [currentBundle]);
   const resourceRows = useMemo<ResourceRow[]>(
-    () =>
-      resources.flatMap((resource) => (resource.id ? [{ id: resource.id, resource }] : [])),
-    [resources]
+    () => browserRows(currentBundle ?? null, selectedType),
+    [currentBundle, selectedType]
   );
   const typeSections = useMemo(
     () =>
@@ -264,11 +247,11 @@ export function ResourceBrowserPage() {
   );
 
   // Pagination state
-  const hasNextPage = currentBundle?.link?.some((l) => l.relation === "next") ?? false;
-  const hasPrevPage = currentBundle?.link?.some((l) => l.relation === "prev") ?? false;
+  const nextPage = bundleLink(currentBundle, "next");
+  const prevPage = bundleLink(currentBundle, "previous");
 
   const handleTypeSelect = (type: string) => {
-    setCurrentBundle(null);
+    setPage(null);
     setIsEditMode(false);
     setSaveError(null);
     navigate(`/resources/${type}`);
@@ -276,7 +259,7 @@ export function ResourceBrowserPage() {
 
   const handleResourceSelect = (id: string) => {
     if (!selectedType) return;
-    navigate(`/resources/${selectedType}/${id}`);
+    navigate(`/resources/${selectedType}/${id}${suffix}`);
   };
 
   const deleteMutation = useDeleteResource();
@@ -306,7 +289,7 @@ export function ResourceBrowserPage() {
       notify({ theme: "danger", title: `${failed} of ${results.length} not deleted` });
     }
     if (deleted.length === 0) return;
-    if (deleted.some((resource) => resource.id === selectedId)) navigate(`/resources/${selectedType}`);
+    if (deleted.some((resource) => resource.id === selectedId)) navigate(`/resources/${selectedType}${suffix}`);
     setChecked([]);
 
     const single = deleted.length === 1 ? deleted[0] : null;
@@ -403,7 +386,7 @@ export function ResourceBrowserPage() {
     setIsEditMode(false);
     setSaveError(null);
     if (selectedType) {
-      navigate(`/resources/${selectedType}`);
+      navigate(`/resources/${selectedType}${suffix}`);
       return;
     }
     navigate("/resources");
@@ -444,40 +427,17 @@ export function ResourceBrowserPage() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   });
 
-  const handleNextPage = async () => {
-    if (currentBundle) {
-      const result = await followLinkMutation.mutateAsync({
-        bundle: currentBundle,
-        relation: "next",
-      });
-      if (result) {
-        setCurrentBundle(result);
-        if (selectedType) {
-          navigate(`/resources/${selectedType}`);
-        }
-      }
-    }
-  };
-
-  const handlePrevPage = async () => {
-    if (currentBundle) {
-      const result = await followLinkMutation.mutateAsync({
-        bundle: currentBundle,
-        relation: "prev",
-      });
-      if (result) {
-        setCurrentBundle(result);
-        if (selectedType) {
-          navigate(`/resources/${selectedType}`);
-        }
-      }
-    }
+  const showPage = (url: string | undefined) => {
+    if (!url || !selectedType) return;
+    setChecked([]);
+    setPage({ type: selectedType, query: appliedQuery, url });
+    if (selectedId) handleCloseDetails();
   };
 
   const handleSave = async () => {
     setSaveError(null);
     try {
-      const parsed = assertFhirResource(JSON.parse(editedResource), "Resource editor save");
+      const parsed = parseEditedResource(editedResource, selectedType, selectedId);
       await updateMutation.mutateAsync(parsed);
       setIsEditMode(false);
       notify({
@@ -518,7 +478,7 @@ export function ResourceBrowserPage() {
       cell: (row) => (
         <ReferenceLink
           reference={`${row.resource.resourceType}/${row.id}`}
-          href={`${import.meta.env.BASE_URL}resources/${row.resource.resourceType}/${row.id}`}
+          href={`${import.meta.env.BASE_URL}resources/${row.resource.resourceType}/${row.id}${suffix}`}
           onClick={(event) => {
             event.preventDefault();
             handleResourceSelect(row.id);
@@ -745,6 +705,8 @@ export function ResourceBrowserPage() {
           onSubmit={(event) => {
             event.preventDefault();
             const next = queryText.trim();
+            setPage(null);
+            setChecked([]);
             setUrlParams(next ? { q: next } : {});
           }}
         >
@@ -760,14 +722,14 @@ export function ResourceBrowserPage() {
         <span className={classes.resultCount}>
           {currentBundle?.total ?? resourceRows.length} total
         </span>
-        {(hasNextPage || hasPrevPage) && (
+        {(nextPage || prevPage) && (
           <div className={classes.paginationActions}>
             <ActionIcon
               variant="subtle"
               size="sm"
               aria-label="Previous page"
-              disabled={!hasPrevPage || followLinkMutation.isPending}
-              onClick={handlePrevPage}
+              disabled={!prevPage}
+              onClick={() => showPage(prevPage)}
             >
               <ChevronLeft width={16} height={16} aria-hidden="true" />
             </ActionIcon>
@@ -775,8 +737,8 @@ export function ResourceBrowserPage() {
               variant="subtle"
               size="sm"
               aria-label="Next page"
-              disabled={!hasNextPage || followLinkMutation.isPending}
-              onClick={handleNextPage}
+              disabled={!nextPage}
+              onClick={() => showPage(nextPage)}
             >
               <ChevronRight width={16} height={16} aria-hidden="true" />
             </ActionIcon>

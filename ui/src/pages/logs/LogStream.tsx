@@ -36,35 +36,16 @@ function LogStreamComponent({
 	connectionError,
 	autoScroll = true,
 }: LogStreamProps) {
-	const containerRef = useRef<HTMLDivElement>(null);
 	const bottomRef = useRef<HTMLDivElement>(null);
 	const userScrolledRef = useRef(false);
-	const prevLogCountRef = useRef(logs.length);
-
-	// Track if user has scrolled away from bottom
+	// Once the ring is full, the latest ID changes while the length stays fixed.
+	const latestId = logs.at(-1)?.id;
 	useEffect(() => {
-		const container = containerRef.current;
-		if (!container) return;
-
-		const handleScroll = () => {
-			const { scrollTop, scrollHeight, clientHeight } = container;
-			const isAtBottom = scrollHeight - scrollTop - clientHeight < 50;
-			userScrolledRef.current = !isAtBottom;
-		};
-
-		container.addEventListener("scroll", handleScroll);
-		return () => container.removeEventListener("scroll", handleScroll);
-	}, []);
-
-	// Auto-scroll to bottom when new logs arrive
-	useEffect(() => {
-		const hasNewLogs = logs.length > prevLogCountRef.current;
-		prevLogCountRef.current = logs.length;
-
-		if (hasNewLogs && autoScroll && !isPaused && !userScrolledRef.current && bottomRef.current) {
-			bottomRef.current.scrollIntoView({ behavior: "smooth" });
+		if (latestId === undefined) userScrolledRef.current = false;
+		if (autoScroll && !isPaused && !userScrolledRef.current) {
+			bottomRef.current?.scrollIntoView({ block: "end" });
 		}
-	}, [logs, autoScroll, isPaused]);
+	}, [latestId, autoScroll, isPaused]);
 
 	if (connectionError) {
 		return (
@@ -80,7 +61,7 @@ function LogStreamComponent({
 
 	if (!isConnected) {
 		return (
-			<div ref={containerRef} className={classes.container}>
+			<div className={classes.container}>
 				<ConnectingSkeleton />
 			</div>
 		);
@@ -103,7 +84,13 @@ function LogStreamComponent({
 	}
 
 	return (
-		<div ref={containerRef} className={classes.container}>
+		<div
+			className={classes.container}
+			onScroll={(event) => {
+				const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+				userScrolledRef.current = scrollHeight - scrollTop - clientHeight >= 50;
+			}}
+		>
 			<div className={classes.logList}>
 				{logs.map((log) => (
 					<LogEntry key={log.id} entry={log} />

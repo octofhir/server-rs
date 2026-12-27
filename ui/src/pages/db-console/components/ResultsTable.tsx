@@ -1,6 +1,6 @@
-import { Alert, DataPreview, Text } from "@octofhir/ui-kit";
+import { Alert, DataTable, type DataTableColumn, Text } from "@octofhir/ui-kit";
 import { CircleAlert as CircleExclamation, Info as CircleInfo } from "lucide-react";
-import { type ReactNode, useMemo } from "react";
+import { memo, type ReactNode, useMemo, useState } from "react";
 import type { SqlResponse, SqlValue } from "@/shared/api/types";
 import classes from "../DbConsolePage.module.css";
 import { JsonCellViewer } from "./JsonCellViewer";
@@ -20,7 +20,7 @@ function renderCellValue(value: SqlValue): ReactNode {
     return <span className={classes.cellNull}>NULL</span>;
   }
   if (typeof value === "object") {
-    return <JsonCellViewer value={value as Record<string, unknown>} />;
+    return <JsonCellViewer value={value} />;
   }
   if (typeof value === "boolean") {
     return (
@@ -35,7 +35,9 @@ function renderCellValue(value: SqlValue): ReactNode {
   return String(value);
 }
 
-export function ResultsTable({ data, error, isPending, filter, maxHeight }: ResultsTableProps) {
+export const ResultsTable = memo(function ResultsTable({
+  data, error, isPending, filter, maxHeight,
+}: ResultsTableProps) {
   const term = filter?.trim().toLowerCase() ?? "";
 
   const filteredRows = useMemo(() => {
@@ -44,9 +46,19 @@ export function ResultsTable({ data, error, isPending, filter, maxHeight }: Resu
     return data.rows.filter((row) => row.some((cell) => cellMatches(cell, term)));
   }, [data, term]);
 
-  const columnTypes = useMemo(() => {
+  const columns = useMemo<DataTableColumn<SqlValue[]>[]>(() => {
     if (!data) return [];
-    return data.columns.map((_col, index) => inferColumnType(data.rows, index));
+    return data.columns.map((name, index) => ({
+      id: String(index),
+      header: (
+        <span className={classes.colHead}>
+          <span className={classes.colName}>{name}</span>
+          <span className={classes.colType}>{inferColumnType(data.rows, index)}</span>
+        </span>
+      ),
+      cell: (row) => renderCellValue(row[index]),
+      width: 180,
+    }));
   }, [data]);
 
   if (isPending) {
@@ -89,29 +101,34 @@ export function ResultsTable({ data, error, isPending, filter, maxHeight }: Resu
     );
   }
 
+  // A new filter starts on page one, even if the previous page no longer exists.
+  return <ResultPages key={term} rows={filteredRows} columns={columns} maxHeight={maxHeight} />;
+});
+
+const PAGE_SIZE = 50;
+
+function ResultPages({ rows, columns, maxHeight }: {
+  rows: SqlValue[][];
+  columns: DataTableColumn<SqlValue[]>[];
+  maxHeight?: number | string;
+}) {
+  const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: PAGE_SIZE });
+  const start = pagination.pageIndex * pagination.pageSize;
+  const visible = useMemo(() => rows.slice(start, start + PAGE_SIZE), [rows, start]);
+
   return (
-    <DataPreview
+    <DataTable
+      key={start}
+      aria-label="SQL query results"
       className={classes.resultGrid}
-      columns={data.columns.map((column, columnIndex) => ({
-        id: `${column}-${columnIndex}`,
-        label: (
-          <span className={classes.colHead}>
-            <span className={classes.colName}>{column}</span>
-            <span className={classes.colType}>{columnTypes[columnIndex]}</span>
-          </span>
-        ),
-        width: 180,
-      }))}
-      rows={filteredRows.map((row) =>
-        Object.fromEntries(
-          data.columns.map((column, columnIndex) => [
-            `${column}-${columnIndex}`,
-            renderCellValue(row[columnIndex]),
-          ])
-        )
-      )}
-      getRowKey={(_row, rowIndex) => `${rowIndex}`}
-      maxHeight={maxHeight ?? "100%"}
+      columns={columns}
+      data={visible}
+      rowCount={rows.length > PAGE_SIZE ? rows.length : undefined}
+      pagination={rows.length > PAGE_SIZE ? pagination : undefined}
+      onPaginationChange={setPagination}
+      stickyHeader
+      fillHeight
+      maxHeight={maxHeight}
     />
   );
 }

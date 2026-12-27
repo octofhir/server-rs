@@ -67,6 +67,15 @@ impl ImportOperation {
                 if name != "input" {
                     continue;
                 }
+                if param.get("resource").is_some()
+                    || param
+                        .as_object()
+                        .is_some_and(|fields| fields.keys().any(|key| key.starts_with("value")))
+                {
+                    return Err(OperationError::InvalidParameters(
+                        "Import input requires parts without a value or resource".into(),
+                    ));
+                }
                 let parts = param.get("part").and_then(|v| v.as_array());
                 let parts = match parts {
                     Some(p) => p,
@@ -79,50 +88,38 @@ impl ImportOperation {
 
                 let mut resource_type = None;
                 let mut url = None;
-                let mut seen = std::collections::HashSet::new();
 
                 for part in parts {
-                    let part_name = part.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if !seen.insert(part_name) {
-                        return Err(OperationError::InvalidParameters(
-                            "Duplicate import input part".into(),
-                        ));
-                    }
-                    if part.get("valueUrl").is_some() && part.get("valueString").is_some() {
-                        return Err(OperationError::InvalidParameters(
-                            "Import input part has multiple values".into(),
-                        ));
-                    }
-                    match part_name {
-                        "type" => {
-                            if resource_type.is_some() {
-                                return Err(OperationError::InvalidParameters(
-                                    "Duplicate input type".into(),
-                                ));
-                            }
-                            resource_type = part
-                                .get("valueString")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                        }
-                        "url" => {
-                            if url.is_some() {
-                                return Err(OperationError::InvalidParameters(
-                                    "Duplicate input url".into(),
-                                ));
-                            }
-                            url = part
-                                .get("valueUrl")
-                                .or_else(|| part.get("valueString"))
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                        }
+                    let (slot, name) = match part["name"].as_str() {
+                        Some("type") => (&mut resource_type, "type"),
+                        Some("url") => (&mut url, "url"),
                         _ => {
                             return Err(OperationError::InvalidParameters(
                                 "Unknown import input part".into(),
                             ));
                         }
+                    };
+                    if slot.is_some() {
+                        return Err(OperationError::InvalidParameters(format!(
+                            "Duplicate input {name}"
+                        )));
                     }
+                    let (field, value) = primitive_field(part, name)?;
+                    if field != "valueString" && !(name == "url" && field == "valueUrl") {
+                        return Err(OperationError::InvalidParameters(format!(
+                            "Invalid value field for input {name}"
+                        )));
+                    }
+                    *slot = Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                OperationError::InvalidParameters(format!(
+                                    "Input {name} must be a string"
+                                ))
+                            })?
+                            .to_owned(),
+                    );
                 }
 
                 match (resource_type, url) {
@@ -526,8 +523,13 @@ async fn process_import_batch(
     }
 
     step.metadata = json!({"errors": errors});
-    match crate::handlers::execute_worker_write_chunk(state, entries, skip_validation, step.clone())
-        .await
+    match crate::handlers::execute_worker_write_chunk(
+        state,
+        entries,
+        crate::handlers::BundleValidation::new(skip_validation, parallelism),
+        step.clone(),
+    )
+    .await
     {
         Ok(result) => {
             created = if let Some(entries) = result["entry"].as_array() {
@@ -592,20 +594,30 @@ fn parameter<'a>(params: &'a Value, name: &str) -> Result<Option<&'a Value>, Ope
             "{name} must occur once"
         )));
     }
-    let mut fields = value
+    primitive_field(value, name).map(|(_, value)| Some(value))
+}
+
+// A Parameters item carries exactly one of value[x], resource or part.
+// Mixing alternatives must not silently change how an import is interpreted.
+fn primitive_field<'a>(
+    item: &'a Value,
+    name: &str,
+) -> Result<(&'a str, &'a Value), OperationError> {
+    let mut fields = item
         .as_object()
         .into_iter()
         .flat_map(|obj| obj.iter())
         .filter(|(key, _)| key.starts_with("value"));
-    let result = fields.next().map(|(_, value)| value).ok_or_else(|| {
-        OperationError::InvalidParameters(format!("{name} requires a primitive value"))
-    })?;
-    if fields.next().is_some() {
-        return Err(OperationError::InvalidParameters(format!(
-            "{name} has multiple values"
-        )));
+    match (fields.next(), fields.next()) {
+        (Some((key, value)), None)
+            if item.get("part").is_none() && item.get("resource").is_none() =>
+        {
+            Ok((key.as_str(), value))
+        }
+        _ => Err(OperationError::InvalidParameters(format!(
+            "{name} requires exactly one primitive value"
+        ))),
     }
-    Ok(Some(result))
 }
 
 fn positive_parameter(params: &Value, name: &str, maximum: usize) -> Result<usize, OperationError> {
@@ -970,6 +982,28 @@ mod tests {
         assert!(read_source_line(&mut reader, 5).await.unwrap().is_none());
         let mut oversized = tokio::io::BufReader::with_capacity(3, &b"12345\n"[..]);
         assert!(read_source_line(&mut oversized, 5).await.is_err());
+    }
+
+    #[test]
+    fn rejects_mixed_import_parameter_forms() {
+        let input = json!({"name":"input","part":[
+            {"name":"type","valueString":"Patient"},
+            {"name":"url","valueUrl":"https://example.org/data"}
+        ]});
+        for key in ["valueBoolean", "resource", "part"] {
+            let mut mixed = input.clone();
+            mixed["part"][1][key] = json!(true);
+            assert!(ImportOperation::parse_inputs(&json!({"parameter":[mixed]})).is_err());
+        }
+        let mut mixed = input.clone();
+        mixed["valueString"] = json!("unexpected");
+        assert!(ImportOperation::parse_inputs(&json!({"parameter":[mixed]})).is_err());
+        let options =
+            json!({"parameter":[{"name":"skipValidation","valueBoolean":true,"part":[]}]});
+        assert!(parameter(&options, "skipValidation").is_err());
+        let mut compatible = input;
+        compatible["part"][1] = json!({"name":"url","valueString":"https://example.org/data"});
+        assert!(ImportOperation::parse_inputs(&json!({"parameter":[compatible]})).is_ok());
     }
 
     #[test]

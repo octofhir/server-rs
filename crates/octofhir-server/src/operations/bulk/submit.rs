@@ -1181,7 +1181,13 @@ async fn write_chunk(
         crate::handlers::execute_trusted_write_chunk(state, entries, step).await
     } else {
         // Each resource was validated above, against the whole manifest.
-        crate::handlers::execute_worker_write_chunk(state, entries, true, step).await
+        crate::handlers::execute_worker_write_chunk(
+            state,
+            entries,
+            crate::handlers::BundleValidation::Skip,
+            step,
+        )
+        .await
     }
 }
 

@@ -2,7 +2,7 @@
  * Monaco Editor Configuration
  *
  * This module configures Monaco with language defaults for Vite.
- * Must be imported before any Monaco usage in the application.
+ * Loaded by the editor theme and GraphiQL on their lazy routes. Keep it out of the app shell.
  *
  * Used for:
  * - SQL editing (DB Console)
@@ -43,8 +43,6 @@ monaco.languages.typescript.javascriptDefaults.setDiagnosticsOptions({
 // Configure @monaco-editor/react to use the local Monaco instance
 // instead of loading from CDN
 loader.config({ monaco });
-
-console.log("[Monaco] Configuration complete");
 
 // Export monaco for use elsewhere if needed
 export { monaco };

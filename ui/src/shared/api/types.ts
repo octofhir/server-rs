@@ -422,6 +422,7 @@ export function isHttpMethod(value: string): value is HttpMethod {
 }
 
 export interface HttpRequestConfig {
+  signal?: AbortSignal;
   method: HttpMethod;
   url: string;
   headers?: Record<string, string>;

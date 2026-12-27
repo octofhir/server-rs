@@ -2484,9 +2484,9 @@ dependencies = [
 
 [[package]]
 name = "fml-check"
-version = "0.2.8"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45ebb62a5a832edf9789de327ed91439b9c0b17a7b63535b7c96dab0c41262d1"
+checksum = "e7d9bfbd6dd91d548e947147e3ffb92a09b9b5e4068dc3b273398d0069a04144"
 dependencies = [
  "fml-syntax",
  "octofhir-fhirschema",
@@ -2495,9 +2495,9 @@ dependencies = [
 
 [[package]]
 name = "fml-engine"
-version = "0.2.8"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc87048c0ccd640cf36529f6556a09bb2bb2684d9e58cefcaf296d99c76b406"
+checksum = "8f21abdff456b3a57b6a880540a0cd6f337faa9251bea9e849c12500c409759c"
 dependencies = [
  "fml-check",
  "fml-model",
@@ -2512,9 +2512,9 @@ dependencies = [
 
 [[package]]
 name = "fml-lsp"
-version = "0.2.8"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "700f61418a87940da7065336aaa0916acd02e8ec57343146929bb33ba5a35aae"
+checksum = "7ba6e6e88d7bcbe5db53c94f50e8efba43fbf4317a46f445604e614a0262c9a1"
 dependencies = [
  "fml-check",
  "fml-model",
@@ -2526,9 +2526,9 @@ dependencies = [
 
 [[package]]
 name = "fml-model"
-version = "0.2.8"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71a85b89ef70bd278e379d9d4d64f9d8331bd06faa70445e4910743f262111e4"
+checksum = "066e4f6958be7df4eb0138322088f73c7420a2e48d8bac40059ec40f5272982d"
 dependencies = [
  "fml-syntax",
  "serde",
@@ -2537,9 +2537,9 @@ dependencies = [
 
 [[package]]
 name = "fml-syntax"
-version = "0.2.8"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c1376e2a91e411e4f5f6c72cb4a9e71a6db39f666b5c842adb40e03f5cde4c"
+checksum = "52a40812c2633ee3aa8d8d60f435ba069be7f2f23219f21954402aca24e63ebb"
 dependencies = [
  "rowan",
 ]
@@ -4659,9 +4659,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-fhirpath"
-version = "0.5.16"
+version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92ff47f4ba8927ea20011610e0ea9ade09ccb73466c7f470eee0ed6e251e03df"
+checksum = "d1675515d881899cf78d11cd422c93c64f167a927889b03f085355e7909dbbca"
 dependencies = [
  "ariadne",
  "async-lsp",
@@ -4704,9 +4704,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-fhirschema"
-version = "0.4.2"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2891ce7ec9c50f5947e836d91a7c60cb4c089b9d95fd04637242d94ea62a1db9"
+checksum = "88dd04f6dfd9ab236884a2f7b542f499cd6ff555ecd3d597b09a0bcd1b033b73"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -5040,9 +5040,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-ucum"
-version = "0.9.4"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d1241d6e522b57a8db2684f768a128994d1565f91a5ab3317e0768a0668e97a"
+checksum = "339b7805020d5081faa67dee3044b13360624e8253d59cc72b50d47461a024ea"
 dependencies = [
  "hashbrown 0.17.1",
  "libm",

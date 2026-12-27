@@ -113,9 +113,16 @@ key with `OCTOFHIR__SECTION__KEY` environment variables.
 Set `OCTOFHIR__SERVER__GROUPED_WRITE_TYPES=Patient,Observation` to let concurrent
 unconditional REST writes of the same type and operation share a PostgreSQL commit.
 The default is empty. Enable this only if clients can accept a shared version ID
-across different resources in a group. Writes that require a transactional
-authorization check or an `If-Match` precondition stay on their existing paths.
-This setting does not change transaction Bundles or `$import`.
+across different resources in a group. This setting does not change transaction
+Bundles or `$import`.
+
+For requests with a write policy, grouping starts at 16 eligible concurrent
+POSTs or PUTs per resource type and verb. The server checks each caller's
+policy against its own proposed row and, for updates, the locked previous row.
+A denial rolls back the group. The denied caller receives the error and other
+callers can retry independently after confirmed rollback. Conditional writes,
+`If-Match`, scoped visibility queries and writes requiring reference locks
+keep their individual transactions.
 
 Each worker drains up to 64 waiting requests without a timer. A full queue falls
 back to independent writes. Each successful response waits for the commit.

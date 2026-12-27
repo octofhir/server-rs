@@ -27,11 +27,7 @@ use tracing::{debug, info, warn};
 /// Normalizes a scalar-or-array JSONB value to an array (null -> `[]`). Used by the
 /// per-param typed extraction functions so a single element and an array of elements
 /// are handled uniformly.
-const FHIR_ARR_DDL: &str = "CREATE OR REPLACE FUNCTION fhir_arr(v jsonb) RETURNS jsonb \
-     LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ \
-       SELECT CASE WHEN v IS NULL THEN '[]'::jsonb \
-         WHEN jsonb_typeof(v)='array' THEN v ELSE jsonb_build_array(v) END; \
-     $$;";
+const FHIR_ARR_DDL: &str = include_str!("../sql/fhir_arr.sql");
 
 /// Numeric min/max hull, as a single `numrange`, over every `.value` scalar a quantity
 /// jsonpath matches (e.g. all `component[*].valueQuantity.value`). The quantity-array

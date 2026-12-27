@@ -718,3 +718,24 @@
   padding: var(--octo-spacing-xl) 0;
   text-align: center;
 }
+
+.jsonCell {
+  max-width: 320px;
+  font: 11px var(--octo-typography-mono);
+}
+
+.jsonCell summary {
+  cursor: pointer;
+  color: var(--octo-accent-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jsonCell pre {
+  margin: 0;
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
