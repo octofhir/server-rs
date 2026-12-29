@@ -211,11 +211,8 @@ async fn sql_export_runs_subjects_as_one_job() {
         .expect("postgres");
     let port = postgres.get_host_port_ipv4(5432).await.unwrap();
     let exports = tempfile::tempdir().unwrap();
-    let (fhir, _server) = start_server(
-        &format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
-        exports.path().to_str().unwrap(),
-    )
-    .await;
+    let postgres_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (fhir, server) = start_server(&postgres_url, exports.path().to_str().unwrap()).await;
     let client = Client::builder().redirect(Policy::none()).build().unwrap();
 
     for (id, gender, code) in [
@@ -540,6 +537,11 @@ async fn sql_export_runs_subjects_as_one_job() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    // The process-wide canonical manager loads packages into the first database.
+    // Restart against that database to exercise the disabled configuration too.
+    drop(server);
+    the_export_of_2_0_can_be_switched_off(&postgres_url).await;
 }
 
 fn view_export() -> Value {
@@ -548,21 +550,13 @@ fn view_export() -> Value {
         "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]}}]})
 }
 
-#[tokio::test]
-async fn the_export_of_2_0_can_be_switched_off() {
-    let postgres = Postgres::default()
-        .with_tag("18-alpine")
-        .start()
-        .await
-        .expect("postgres");
-    let port = postgres.get_host_port_ipv4(5432).await.unwrap();
+async fn the_export_of_2_0_can_be_switched_off(postgres_url: &str) {
     let exports = tempfile::tempdir().unwrap();
-    let (fhir, _server) = start_configured(
-        &format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
-        exports.path().to_str().unwrap(),
-        |config| config.sql_on_fhir.viewdefinition_export = false,
-    )
-    .await;
+    let (fhir, _server) =
+        start_configured(postgres_url, exports.path().to_str().unwrap(), |config| {
+            config.sql_on_fhir.viewdefinition_export = false
+        })
+        .await;
     let client = Client::builder().redirect(Policy::none()).build().unwrap();
 
     let response = client

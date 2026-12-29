@@ -1328,12 +1328,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
-name = "bytecount"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
-
-[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2425,9 +2419,9 @@ dependencies = [
 
 [[package]]
 name = "fhir-toolbox"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "151dd1f30b3d62a3ccfdf2c571534e4186636478ddbd463226d2c742398c579c"
+checksum = "8108d9549fd10d697b48ce3eb53d9d5f1e38201ef934d4fdf11beacab1b4ff5d"
 dependencies = [
  "async-trait",
  "fhir-diff",
@@ -4381,9 +4375,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-canonical-core"
-version = "0.2.19"
+version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70a3f64ce4787a723edc22f4a4632a05d0e6a8991d2bf370b389e3d9c53b75d5"
+checksum = "3796f7045689c4d1f01f1df861db857484c5e9f70e6fb1e70777c512add83c43"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4397,10 +4391,8 @@ dependencies = [
  "futures-util",
  "hex",
  "lru 0.19.0",
- "num_cpus",
  "parking_lot 0.12.5",
  "rand 0.10.3",
- "rayon",
  "reflink-copy",
  "regex",
  "reqwest 0.12.28",
@@ -4553,7 +4545,7 @@ dependencies = [
  "octofhir-fhir-model",
  "once_cell",
  "parking_lot 0.12.5",
- "quick-xml",
+ "quick-xml 0.42.0",
  "serde",
  "serde_json",
  "thiserror",
@@ -4659,9 +4651,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-fhirpath"
-version = "0.5.18"
+version = "0.5.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1675515d881899cf78d11cd422c93c64f167a927889b03f085355e7909dbbca"
+checksum = "13ca37037237c580f0035bd1cbdb840564c7767bc451914ea4297726d8a2d721"
 dependencies = [
  "ariadne",
  "async-lsp",
@@ -4671,26 +4663,24 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "chumsky",
+ "futures-channel",
  "futures-util",
  "hex",
  "html-escape",
  "indexmap 2.14.2",
- "log",
  "lsp-types",
  "moka",
  "octofhir-fhir-model",
  "octofhir-ucum",
- "once_cell",
  "papaya",
  "parking_lot 0.13.0",
- "quick-xml",
+ "quick-xml 0.43.0",
  "regex",
  "rust_decimal",
  "serde",
  "serde_json",
  "smallvec",
  "stacker",
- "tabled",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -4704,9 +4694,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-fhirschema"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88dd04f6dfd9ab236884a2f7b542f499cd6ff555ecd3d597b09a0bcd1b033b73"
+checksum = "96be8ea1bd46a764f4f3bf88a01dd3658588c3172b9dad3914efc74146f1c2b1"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -4715,12 +4705,13 @@ dependencies = [
  "futures-util",
  "moka",
  "octofhir-fhir-model",
- "quick-xml",
+ "quick-xml 0.42.0",
  "regex",
  "serde",
  "serde_json",
  "sha1 0.11.0",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -4936,7 +4927,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "pem 4.0.0",
  "promql-parser",
- "quick-xml",
+ "quick-xml 0.42.0",
  "rand 0.10.3",
  "rcgen",
  "redis",
@@ -4975,9 +4966,9 @@ dependencies = [
 
 [[package]]
 name = "octofhir-sof"
-version = "0.3.5"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcfde663c44c2de8cec3ab4b45eeb3db742d7443783bc6672a9f0c981d4ced7e"
+checksum = "dd1b2d27a3d9c534be8b63263664924f555dfe615362e75c7a235f2bdfd7ae4d"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5046,7 +5037,7 @@ checksum = "339b7805020d5081faa67dee3044b13360624e8253d59cc72b50d47461a024ea"
 dependencies = [
  "hashbrown 0.17.1",
  "libm",
- "quick-xml",
+ "quick-xml 0.42.0",
  "rust_decimal",
  "serde",
  "spin 0.12.3",
@@ -5261,17 +5252,6 @@ checksum = "da2442474a9404698c42509b8967f437249dbc7b50493e83020333d3943ec0ae"
 dependencies = [
  "equivalent",
  "seize",
-]
-
-[[package]]
-name = "papergrid"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0984e668274d34691bc2b262ef0d115de5fa9973bcdee7ae32213f93099153e"
-dependencies = [
- "bytecount",
- "fnv",
- "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -5518,9 +5498,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -5770,6 +5750,15 @@ checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
  "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -6481,7 +6470,7 @@ dependencies = [
  "base64 0.23.1",
  "bergshamra",
  "flate2",
- "quick-xml",
+ "quick-xml 0.42.0",
  "thiserror",
  "time",
  "url",
@@ -6580,9 +6569,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -6602,18 +6591,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7208,16 +7197,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tabled"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d2596a104db1900b943f97d793a6c99addca918c4525c999f751a0f17d472eb"
-dependencies = [
- "papergrid",
- "testing_table",
-]
-
-[[package]]
 name = "tagptr"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7285,15 +7264,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5985fde5befe4ffa77a052e035e16c2da86e8bae301baa9f9904ad3c494d357"
 dependencies = [
  "testcontainers",
-]
-
-[[package]]
-name = "testing_table"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f8daae29995a24f65619e19d8d31dea5b389f3d853d8bf297bbf607cd0014cc"
-dependencies = [
- "unicode-width 0.2.3",
 ]
 
 [[package]]

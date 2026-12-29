@@ -287,4 +287,74 @@ async fn viewdefinition_run_over_server_data() {
     assert_eq!(status, StatusCode::OK, "{over_inline}");
     assert_eq!(ndjson(&over_server), ndjson(&over_inline));
     assert_eq!(ndjson(&over_server).len(), 3);
+
+    // UsCoreBloodPressures uses sibling filters on the same component array.
+    // Reverse the component order so positional extraction cannot pass.
+    let bp = create(
+        &client,
+        &fhir,
+        json!({
+            "resourceType":"Observation","status":"final",
+            "code":{"coding":[{"system":"http://loinc.org","code":"85354-9"}]},
+            "subject":{"reference":format!("Patient/{alice_id}")},
+            "component":[
+                {"code":{"coding":[{"system":"http://loinc.org","code":"8462-4"}]},
+                 "valueQuantity":{"value":80,"unit":"mm[Hg]"}},
+                {"code":{"coding":[{"system":"http://loinc.org","code":"8480-6"}]},
+                 "valueQuantity":{"value":120,"unit":"mm[Hg]"}}
+            ]
+        }),
+    )
+    .await;
+    let view = json!({
+        "resourceType":"ViewDefinition","status":"active","resource":"Observation",
+        "constant":[{"name":"sbp","valueCode":"8480-6"},{"name":"dbp","valueCode":"8462-4"}],
+        "where":[{"path":"code.coding.exists(code='85354-9')"}],
+        "select":[
+            {"forEach":"component.where(code.coding.exists(system='http://loinc.org' and code=%sbp)).first()",
+             "column":[{"name":"systolic","path":"value.ofType(Quantity).value"},
+                       {"name":"unit","path":"value.ofType(Quantity).unit"}]},
+            {"forEach":"component.where(code.coding.exists(system='http://loinc.org' and code=%dbp)).first()",
+             "column":[{"name":"diastolic","path":"value.ofType(Quantity).value"}]}
+        ]
+    });
+    let mut parameters = vec![json!({"name":"viewResource","resource":view})];
+    for inline in [false, true] {
+        if inline {
+            parameters.push(json!({"name":"resource","resource":bp}));
+        }
+        let (status, _, body) = run(&client, &typed, json!(parameters)).await;
+        assert_eq!(status, StatusCode::OK, "inline={inline}: {body}");
+        let rows = ndjson(&body);
+        assert_eq!(rows.len(), 1, "inline={inline}: {body}");
+        assert_eq!(rows[0]["systolic"].as_f64(), Some(120.0));
+        assert_eq!(rows[0]["diastolic"].as_f64(), Some(80.0));
+        assert_eq!(rows[0]["unit"], "mm[Hg]");
+    }
+
+    // ConditionFlat must preserve partial dates and the original offset and precision.
+    let conditions = json!({
+        "resourceType":"ViewDefinition","status":"active","resource":"Condition",
+        "select":[{"column":[
+            {"name":"onset_datetime","path":"onset.ofType(dateTime)","type":"dateTime"}
+        ]}]
+    });
+    let mut parameters = vec![json!({"name":"viewResource","resource":conditions})];
+    let onsets = ["2024-02", "2024-02-01T12:30:00.250+02:00"];
+    for onset in onsets {
+        let condition = create(
+            &client,
+            &fhir,
+            json!({"resourceType":"Condition","subject":{"reference":format!("Patient/{alice_id}")},
+                   "onsetDateTime":onset}),
+        )
+        .await;
+        parameters.push(json!({"name":"resource","resource":condition}));
+    }
+    let expected = onsets.map(|onset| json!({"onset_datetime":onset}));
+    for input in [&parameters[..1], &parameters[..]] {
+        let (status, _, body) = run(&client, &typed, json!(input)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(ndjson(&body), expected, "{body}");
+    }
 }
